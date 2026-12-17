@@ -27,12 +27,17 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   int _fps = 0;
   int _w = 0;
   int _h = 0;
+  int _kbps = 0;
+  int _viewers = 0;
+  int _port = 0;
+  List<String> _addresses = const [];
 
   @override
   void initState() {
     super.initState();
     _sub = KcastNative.events().listen(_onEvent);
     _loadStatus();
+    _loadAddresses();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!_paused && mounted) {
         setState(() => _seconds++);
@@ -64,7 +69,21 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
       _capturing = s.capturing;
       _w = s.width;
       _h = s.height;
+      _viewers = s.viewers;
+      _port = s.port;
     });
+  }
+
+  Future<void> _loadAddresses() async {
+    final list = await KcastNative.localAddresses();
+    if (!mounted) return;
+    setState(() => _addresses = list);
+  }
+
+  String get _outgoing {
+    if (!_capturing) return '--';
+    if (_kbps >= 1000) return '${(_kbps / 1000).toStringAsFixed(1)} Mbps';
+    return '$_kbps kbps';
   }
 
   void _onEvent(CaptureEvent e) {
@@ -74,13 +93,22 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
       Navigator.of(context).popUntil((route) => route.isFirst);
       return;
     }
+    if (e.type == 'viewers') {
+      setState(() => _viewers = e.viewers);
+      return;
+    }
     if (e.type == 'started' || e.type == 'stats') {
       setState(() {
         _capturing = true;
         _fps = e.fps;
         _w = e.width;
         _h = e.height;
+        if (e.type == 'stats') {
+          _kbps = e.kbps;
+          _viewers = e.viewers;
+        }
       });
+      if (_port == 0) _loadStatus();
     }
   }
 
@@ -197,17 +225,17 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                 Expanded(
                   child: InkWell(
                     onTap: _openViewers,
-                    child: const _Stat(
+                    child: _Stat(
                       icon: Icons.people_outline,
-                      value: '0',
+                      value: '$_viewers',
                       label: 'Viewers',
                     ),
                   ),
                 ),
-                const Expanded(
+                Expanded(
                   child: _Stat(
                     icon: Icons.network_check,
-                    value: '--',
+                    value: _outgoing,
                     label: 'Outgoing',
                   ),
                 ),
@@ -216,6 +244,41 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                     icon: Icons.hd_outlined,
                     value: cfg.quality,
                     label: 'Quality',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          SheetCard(
+            child: Row(
+              children: [
+                const Icon(Icons.link, color: AppColors.purpleDark),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Viewers connect to',
+                        style: TextStyle(
+                          color: AppColors.ink,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        _addresses.isEmpty
+                            ? 'No Wi-Fi or hotspot address found yet.'
+                            : _addresses
+                                .map((a) =>
+                                    '$a:${_port == 0 ? KcastNative.defaultPort : _port}')
+                                .join('\n'),
+                        style: const TextStyle(
+                          color: AppColors.muted,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
@@ -230,7 +293,10 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                 label: _paused ? 'Resume' : 'Pause',
                 background: Colors.white,
                 iconColor: AppColors.purpleDark,
-                onTap: () => setState(() => _paused = !_paused),
+                onTap: () {
+                  setState(() => _paused = !_paused);
+                  KcastNative.setPaused(_paused);
+                },
               ),
               _RoundAction(
                 icon: Icons.stop,
@@ -256,9 +322,9 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
           ),
           const SizedBox(height: 18),
           const PreviewNote(
-            'Your screen is being captured on this phone. Frames only update '
-            'when the screen changes. Streaming to viewers arrives in the '
-            'next steps, so viewer and speed values are placeholders.',
+            'Streaming works on your local network only for now. The link is '
+            'not encrypted yet and viewers join by typing the address above. '
+            'QR, discovery and encryption come in the next steps.',
           ),
         ],
       ),

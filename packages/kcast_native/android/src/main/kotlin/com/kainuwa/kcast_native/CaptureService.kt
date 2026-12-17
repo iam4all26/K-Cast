@@ -9,27 +9,22 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.view.Surface
 import android.view.WindowManager
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Foreground service that owns the MediaProjection session.
- *
- * Step 2: captures the screen into an ImageReader and counts frames, which
- * proves the capture pipeline works. The hardware encoder replaces the
- * ImageReader in the next step.
+ * Foreground service that owns the broadcast:
+ * MediaProjection -> VirtualDisplay -> one H.264 encoder -> StreamServer -> viewers.
  */
 class CaptureService : Service() {
 
@@ -38,10 +33,15 @@ class CaptureService : Service() {
         const val ACTION_STOP = "com.kainuwa.kcast_native.STOP"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "data"
+        const val EXTRA_QUALITY = "quality"
+        const val EXTRA_FPS = "fps"
+        const val EXTRA_MAX_VIEWERS = "max_viewers"
+        const val EXTRA_PIN = "pin"
+
+        const val STREAM_PORT = 47800
 
         private const val CHANNEL_ID = "kcast_capture"
         private const val NOTIFICATION_ID = 7001
-        private const val MAX_LONG_SIDE = 1280
 
         @Volatile
         var running = false
@@ -53,16 +53,25 @@ class CaptureService : Service() {
         var height = 0
 
         @Volatile
+        var viewers = 0
+
+        @Volatile
+        var port = 0
+
+        @Volatile
         var lastError: String? = null
+
+        @Volatile
+        var instance: CaptureService? = null
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var projection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
-    private var imageReader: ImageReader? = null
-    private var bgThread: HandlerThread? = null
-    private var bgHandler: Handler? = null
+    private var encoder: VideoEncoder? = null
+    private var inputSurface: Surface? = null
+    private var server: StreamServer? = null
     private var statsRunnable: Runnable? = null
     private val frames = AtomicInteger(0)
 
@@ -82,6 +91,12 @@ class CaptureService : Service() {
             stopCapture()
         }
         super.onDestroy()
+    }
+
+    /** Pauses or resumes sending frames to viewers (capture keeps running). */
+    fun setPaused(paused: Boolean) {
+        server?.paused = paused
+        if (!paused) encoder?.requestKeyFrame()
     }
 
     private fun startCapture(intent: Intent) {
@@ -117,6 +132,27 @@ class CaptureService : Service() {
             return
         }
 
+        val quality = intent.getStringExtra(EXTRA_QUALITY) ?: "720p"
+        val fps = intent.getIntExtra(EXTRA_FPS, 30)
+        val maxViewers = intent.getIntExtra(EXTRA_MAX_VIEWERS, 10)
+        val pin = intent.getStringExtra(EXTRA_PIN)
+        val longSide: Int
+        val bitrate: Int
+        when (quality) {
+            "480p" -> {
+                longSide = 854
+                bitrate = 1_500_000
+            }
+            "1080p" -> {
+                longSide = 1920
+                bitrate = 6_000_000
+            }
+            else -> {
+                longSide = 1280
+                bitrate = 3_000_000
+            }
+        }
+
         try {
             val manager =
                 getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -136,25 +172,43 @@ class CaptureService : Service() {
             projectionCallback = callback
             mp.registerCallback(callback, mainHandler)
 
-            val size = captureSize()
+            val size = captureSize(longSide)
             width = size.first
             height = size.second
 
-            val thread = HandlerThread("kcast-capture")
-            thread.start()
-            bgThread = thread
-            val handler = Handler(thread.looper)
-            bgHandler = handler
+            val srv = StreamServer(
+                STREAM_PORT,
+                width,
+                height,
+                pin,
+                maxViewers,
+                { count ->
+                    viewers = count
+                    CaptureEvents.emit(mapOf("event" to "viewers", "viewers" to count))
+                },
+                { encoder?.requestKeyFrame() }
+            )
+            srv.start()
+            server = srv
+            port = srv.boundPort
 
-            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-            imageReader = reader
-            reader.setOnImageAvailableListener({ r ->
-                val image = r.acquireLatestImage()
-                if (image != null) {
-                    image.close()
-                    frames.incrementAndGet()
+            val enc = VideoEncoder(width, height, bitrate, fps, object : VideoEncoder.Listener {
+                override fun onConfig(data: ByteArray) {
+                    srv.onConfig(data)
                 }
-            }, handler)
+
+                override fun onFrame(data: ByteArray, keyFrame: Boolean, ptsUs: Long) {
+                    frames.incrementAndGet()
+                    srv.onFrame(data, keyFrame, ptsUs)
+                }
+
+                override fun onError(message: String) {
+                    mainHandler.post { fail(message) }
+                }
+            })
+            val surface = enc.start()
+            encoder = enc
+            inputSurface = surface
 
             val dpi = resources.displayMetrics.densityDpi
             virtualDisplay = mp.createVirtualDisplay(
@@ -163,13 +217,15 @@ class CaptureService : Service() {
                 height,
                 dpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface,
+                surface,
                 null,
                 null
             )
 
             running = true
+            instance = this
             lastError = null
+            viewers = 0
             frames.set(0)
             CaptureEvents.emit(
                 mapOf("event" to "started", "width" to width, "height" to height)
@@ -178,27 +234,30 @@ class CaptureService : Service() {
             val ticker = object : Runnable {
                 override fun run() {
                     if (!running) return
-                    val fps = frames.getAndSet(0)
+                    val fps2 = frames.getAndSet(0)
+                    val kbps = ((server?.takeSentBytes() ?: 0L) * 8L / 1000L).toInt()
                     CaptureEvents.emit(
                         mapOf(
                             "event" to "stats",
-                            "fps" to fps,
+                            "fps" to fps2,
                             "width" to width,
-                            "height" to height
+                            "height" to height,
+                            "kbps" to kbps,
+                            "viewers" to viewers
                         )
                     )
-                    bgHandler?.postDelayed(this, 1000)
+                    mainHandler.postDelayed(this, 1000)
                 }
             }
             statsRunnable = ticker
-            handler.postDelayed(ticker, 1000)
+            mainHandler.postDelayed(ticker, 1000)
         } catch (e: Exception) {
-            fail("Screen capture failed: ${e.message}")
+            fail("Broadcast failed to start: ${e.message}")
         }
     }
 
-    /** Real display size, scaled so the long side is at most 1280 and both sides are even. */
-    private fun captureSize(): Pair<Int, Int> {
+    /** Real display size scaled so the long side fits [maxLongSide]; both sides even. */
+    private fun captureSize(maxLongSide: Int): Pair<Int, Int> {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -206,7 +265,7 @@ class CaptureService : Service() {
         val w = metrics.widthPixels
         val h = metrics.heightPixels
         val longSide = maxOf(w, h)
-        val scale = if (longSide > MAX_LONG_SIDE) MAX_LONG_SIDE.toFloat() / longSide else 1f
+        val scale = if (longSide > maxLongSide) maxLongSide.toFloat() / longSide else 1f
         val outW = (w * scale).toInt() and 1.inv()
         val outH = (h * scale).toInt() and 1.inv()
         return Pair(maxOf(outW, 2), maxOf(outH, 2))
@@ -221,8 +280,9 @@ class CaptureService : Service() {
     private fun stopCapture() {
         val wasRunning = running
         running = false
+        instance = null
 
-        statsRunnable?.let { bgHandler?.removeCallbacks(it) }
+        statsRunnable?.let { mainHandler.removeCallbacks(it) }
         statsRunnable = null
 
         try {
@@ -233,11 +293,25 @@ class CaptureService : Service() {
         virtualDisplay = null
 
         try {
-            imageReader?.close()
+            server?.stop()
         } catch (e: Exception) {
-            // Already closed.
+            // Ignore.
         }
-        imageReader = null
+        server = null
+
+        try {
+            encoder?.stop()
+        } catch (e: Exception) {
+            // Ignore.
+        }
+        encoder = null
+
+        try {
+            inputSurface?.release()
+        } catch (e: Exception) {
+            // Ignore.
+        }
+        inputSurface = null
 
         val mp = projection
         val cb = projectionCallback
@@ -252,12 +326,10 @@ class CaptureService : Service() {
             }
         }
 
-        bgThread?.quitSafely()
-        bgThread = null
-        bgHandler = null
-
         width = 0
         height = 0
+        viewers = 0
+        port = 0
 
         if (wasRunning) {
             CaptureEvents.emit(mapOf("event" to "stopped"))

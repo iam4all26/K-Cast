@@ -28,7 +28,13 @@ class _CastingPermissionScreenState extends State<CastingPermissionScreen> {
     // Android 13+ needs notification permission so the broadcast
     // notification is visible. Capture can still start if it is refused.
     await KcastNative.requestNotificationPermission();
-    final error = await KcastNative.startCapture();
+    final cfg = widget.config;
+    final error = await KcastNative.startCapture(
+      quality: cfg.quality,
+      fps: cfg.fps,
+      maxViewers: cfg.maxViewers,
+      pin: cfg.pin,
+    );
     if (!mounted) return;
 
     if (error != null) {

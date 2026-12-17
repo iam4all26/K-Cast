@@ -7,6 +7,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.Surface
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -14,8 +17,12 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.PluginRegistry
+import io.flutter.view.TextureRegistry
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.Collections
 
-/** Bridges Flutter to the native capture engine. */
+/** Bridges Flutter to the native broadcast and viewer engines. */
 class KcastNativePlugin :
     FlutterPlugin,
     MethodChannel.MethodCallHandler,
@@ -28,15 +35,23 @@ class KcastNativePlugin :
         private const val NOTIFICATION_REQUEST = 7302
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
     private var appContext: Context? = null
+    private var textures: TextureRegistry? = null
     private var activityBinding: ActivityPluginBinding? = null
     private var pendingCapture: MethodChannel.Result? = null
     private var pendingNotification: MethodChannel.Result? = null
+    private var pendingArgs: Map<*, *>? = null
+
+    private var viewer: ViewerSession? = null
+    private var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
+    private var viewerSurface: Surface? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
+        textures = binding.textureRegistry
         methodChannel = MethodChannel(binding.binaryMessenger, "com.kainuwa.cast/capture").also {
             it.setMethodCallHandler(this)
         }
@@ -54,11 +69,13 @@ class KcastNativePlugin :
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        disconnectViewer()
         methodChannel?.setMethodCallHandler(null)
         eventChannel?.setStreamHandler(null)
         methodChannel = null
         eventChannel = null
         CaptureEvents.sink = null
+        textures = null
         appContext = null
     }
 
@@ -93,7 +110,7 @@ class KcastNativePlugin :
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "requestNotificationPermission" -> requestNotificationPermission(result)
-            "startCapture" -> startCapture(result)
+            "startCapture" -> startCapture(call, result)
             "stopCapture" -> {
                 val context = appContext
                 if (context != null && CaptureService.running) {
@@ -104,16 +121,51 @@ class KcastNativePlugin :
                 }
                 result.success(true)
             }
+            "setPaused" -> {
+                CaptureService.instance?.setPaused(call.argument<Boolean>("paused") == true)
+                result.success(true)
+            }
             "status" -> result.success(
                 mapOf(
                     "capturing" to CaptureService.running,
                     "width" to CaptureService.width,
                     "height" to CaptureService.height,
+                    "viewers" to CaptureService.viewers,
+                    "port" to CaptureService.port,
                     "error" to CaptureService.lastError
                 )
             )
+            "localAddresses" -> result.success(localAddresses())
+            "connectViewer" -> connectViewer(call, result)
+            "disconnectViewer" -> {
+                disconnectViewer()
+                result.success(true)
+            }
             else -> result.notImplemented()
         }
+    }
+
+    private fun localAddresses(): List<String> {
+        val found = ArrayList<String>()
+        try {
+            for (ni in Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp || ni.isLoopback) continue
+                val name = ni.name.lowercase()
+                // Skip mobile-data interfaces.
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") ||
+                    name.startsWith("v4-") || name.startsWith("tun")
+                ) continue
+                for (addr in Collections.list(ni.inetAddresses)) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val host = addr.hostAddress
+                        if (host != null) found.add(host)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            // Return what we have.
+        }
+        return found
     }
 
     private fun requestNotificationPermission(result: MethodChannel.Result) {
@@ -137,7 +189,7 @@ class KcastNativePlugin :
         )
     }
 
-    private fun startCapture(result: MethodChannel.Result) {
+    private fun startCapture(call: MethodCall, result: MethodChannel.Result) {
         val activity = activityBinding?.activity
         if (activity == null) {
             result.error("no_activity", "No active screen.", null)
@@ -148,6 +200,7 @@ class KcastNativePlugin :
             return
         }
         CaptureService.lastError = null
+        pendingArgs = call.arguments as? Map<*, *>
         val manager =
             activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         pendingCapture?.success(false)
@@ -159,12 +212,22 @@ class KcastNativePlugin :
         if (requestCode != CAPTURE_REQUEST) return false
         val result = pendingCapture
         pendingCapture = null
+        val args = pendingArgs
+        pendingArgs = null
         val context = appContext
         if (resultCode == Activity.RESULT_OK && data != null && context != null) {
             val intent = Intent(context, CaptureService::class.java).apply {
                 action = CaptureService.ACTION_START
                 putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
                 putExtra(CaptureService.EXTRA_DATA, data)
+                putExtra(CaptureService.EXTRA_QUALITY, (args?.get("quality") as? String) ?: "720p")
+                putExtra(CaptureService.EXTRA_FPS, (args?.get("fps") as? Number)?.toInt() ?: 30)
+                putExtra(
+                    CaptureService.EXTRA_MAX_VIEWERS,
+                    (args?.get("maxViewers") as? Number)?.toInt() ?: 10
+                )
+                val pin = args?.get("pin") as? String
+                if (pin != null) putExtra(CaptureService.EXTRA_PIN, pin)
             }
             if (Build.VERSION.SDK_INT >= 26) {
                 context.startForegroundService(intent)
@@ -190,5 +253,79 @@ class KcastNativePlugin :
             grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
         )
         return true
+    }
+
+    // ---- Viewer side ----
+
+    private fun connectViewer(call: MethodCall, result: MethodChannel.Result) {
+        val host = call.argument<String>("host")
+        val port = call.argument<Int>("port")
+        val pin = call.argument<String>("pin") ?: ""
+        val registry = textures
+        if (host == null || port == null || registry == null) {
+            result.success(mapOf("error" to "Missing connection details."))
+            return
+        }
+        disconnectViewer()
+
+        val session = ViewerSession(host, port, pin) { message ->
+            mainHandler.post {
+                viewer = null
+                releaseTexture()
+                CaptureEvents.emit(mapOf("event" to "viewer_closed", "message" to message))
+            }
+        }
+        Thread({
+            val error = session.connect()
+            mainHandler.post {
+                if (error != null) {
+                    result.success(mapOf("error" to error))
+                } else {
+                    try {
+                        val entry = registry.createSurfaceTexture()
+                        entry.surfaceTexture().setDefaultBufferSize(session.width, session.height)
+                        val surface = Surface(entry.surfaceTexture())
+                        textureEntry = entry
+                        viewerSurface = surface
+                        session.start(surface)
+                        viewer = session
+                        result.success(
+                            mapOf(
+                                "textureId" to entry.id(),
+                                "width" to session.width,
+                                "height" to session.height
+                            )
+                        )
+                    } catch (e: Exception) {
+                        session.close()
+                        releaseTexture()
+                        result.success(
+                            mapOf("error" to "Could not start the video decoder: ${e.message}")
+                        )
+                    }
+                }
+            }
+        }, "kcast-viewer-connect").start()
+    }
+
+    private fun disconnectViewer() {
+        viewer?.close()
+        viewer = null
+        releaseTexture()
+    }
+
+    private fun releaseTexture() {
+        try {
+            viewerSurface?.release()
+        } catch (e: Exception) {
+            // Ignore.
+        }
+        viewerSurface = null
+        try {
+            textureEntry?.release()
+        } catch (e: Exception) {
+            // Ignore.
+        }
+        textureEntry = null
     }
 }

@@ -1,14 +1,84 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:kcast_native/kcast_native.dart';
 
 import '../theme/app_theme.dart';
 
-/// Full-screen viewer. Shows a placeholder until streaming is connected.
-class ViewingScreen extends StatelessWidget {
-  const ViewingScreen({super.key});
+/// Full-screen viewer: connects to a broadcaster and shows its screen.
+class ViewingScreen extends StatefulWidget {
+  const ViewingScreen({
+    super.key,
+    required this.host,
+    required this.port,
+    required this.pin,
+  });
+
+  final String host;
+  final int port;
+  final String pin;
+
+  @override
+  State<ViewingScreen> createState() => _ViewingScreenState();
+}
+
+class _ViewingScreenState extends State<ViewingScreen> {
+  StreamSubscription<CaptureEvent>? _sub;
+  int? _textureId;
+  int _w = 0;
+  int _h = 0;
+  String _message = 'Connecting...';
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = KcastNative.events().listen(_onEvent);
+    _connect();
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    KcastNative.disconnectViewer();
+    super.dispose();
+  }
+
+  Future<void> _connect() async {
+    final r = await KcastNative.connectViewer(
+      host: widget.host,
+      port: widget.port,
+      pin: widget.pin,
+    );
+    if (!mounted) return;
+    if (r.error != null || r.textureId == null) {
+      setState(() {
+        _failed = true;
+        _message = r.error ?? 'Could not connect.';
+      });
+      return;
+    }
+    setState(() {
+      _textureId = r.textureId;
+      _w = r.width;
+      _h = r.height;
+    });
+  }
+
+  void _onEvent(CaptureEvent e) {
+    if (!mounted) return;
+    if (e.type == 'viewer_closed') {
+      final messenger = ScaffoldMessenger.of(context);
+      final text = e.message ?? 'Disconnected.';
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      messenger.showSnackBar(SnackBar(content: Text(text)));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final connected = _textureId != null && _w > 0 && _h > 0;
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.light,
       child: Scaffold(
@@ -25,69 +95,68 @@ class ViewingScreen extends StatelessWidget {
                           color: Colors.white, size: 30),
                       onPressed: () => Navigator.of(context).maybePop(),
                     ),
-                    const Icon(Icons.circle, color: AppColors.green, size: 10),
+                    Icon(
+                      Icons.circle,
+                      color: connected ? AppColors.green : Colors.orange,
+                      size: 10,
+                    ),
                     const SizedBox(width: 8),
-                    const Text(
-                      'K-Cast Live',
-                      style: TextStyle(
+                    Text(
+                      connected ? 'K-Cast Live' : 'K-Cast',
+                      style: const TextStyle(
                         color: Colors.white,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
                     const Spacer(),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: Colors.white24,
-                        borderRadius: BorderRadius.circular(8),
+                    if (connected)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Colors.white24,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          '${_w}x$_h',
+                          style: const TextStyle(color: Colors.white),
+                        ),
                       ),
-                      child: const Text('720p',
-                          style: TextStyle(color: Colors.white)),
-                    ),
-                    const SizedBox(width: 8),
-                    const Icon(Icons.fullscreen, color: Colors.white),
                   ],
                 ),
               ),
               Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Container(
-                    width: double.infinity,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(22),
-                      gradient: const LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          Color(0xFF6D28D9),
-                          Color(0xFFEC4899),
-                          Color(0xFFF59E0B),
-                        ],
-                      ),
-                    ),
-                    child: const Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(Icons.cast, color: Colors.white, size: 54),
-                        SizedBox(height: 12),
-                        Text(
-                          'Waiting for broadcast...',
-                          style: TextStyle(color: Colors.white, fontSize: 16),
+                child: Center(
+                  child: connected
+                      ? AspectRatio(
+                          aspectRatio: _w / _h,
+                          child: Texture(textureId: _textureId!),
+                        )
+                      : Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (!_failed)
+                                const CircularProgressIndicator(
+                                    color: Colors.white)
+                              else
+                                const Icon(Icons.error_outline,
+                                    color: Colors.white70, size: 48),
+                              const SizedBox(height: 16),
+                              Text(
+                                _message,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                    color: Colors.white, fontSize: 16),
+                              ),
+                            ],
+                          ),
                         ),
-                        SizedBox(height: 4),
-                        Text(
-                          'Preview build: no stream yet.',
-                          style: TextStyle(color: Colors.white70, fontSize: 13),
-                        ),
-                      ],
-                    ),
-                  ),
                 ),
               ),
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                 child: SizedBox(
                   width: double.infinity,
                   height: 54,
