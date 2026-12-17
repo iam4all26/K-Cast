@@ -1,0 +1,739 @@
+# Installed by K-Git Studio. Run it from the Builds tab.
+# kgit-workflow-version: 10
+name: K-Git Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'What to build'
+        required: true
+        default: apk
+        type: choice
+        options:
+          - apk
+          - aab
+          - both
+      publish_release:
+        description: 'Also publish the files as a GitHub pre-release'
+        required: false
+        default: false
+        type: boolean
+      apk_abi:
+        description: 'APK phone type: universal works on every phone; the others make a smaller file'
+        required: false
+        default: universal
+        type: choice
+        options:
+          - universal
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+
+permissions:
+  contents: write # needed only to publish a release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android host project (if missing)
+        run: |
+          set -euo pipefail
+          if [ ! -d android ]; then
+            # app_package.txt (one line, for example com.company.app) is the single place the package name lives.
+            PKG="$(tr -d '[:space:]' < app_package.txt 2>/dev/null || true)"
+            if ! echo "$PKG" | grep -Eq '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$'; then PKG="com.kainuwa.cast"; fi
+            flutter create --platforms=android --project-name "${PKG##*.}" --org "${PKG%.*}" /tmp/kgit_scaffold
+            cp -r /tmp/kgit_scaffold/android ./android
+            # App name: app_name.txt (one line) is the single place it lives. Without it, the pubspec name is title-cased.
+            NAME="$(head -n1 app_name.txt 2>/dev/null | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+            if [ -z "$NAME" ]; then
+              NAME="$(grep -m1 '^name:' pubspec.yaml | sed 's/^name:[[:space:]]*//' | tr '_' ' ' | sed -E 's/(^| )([a-z])/\1\u\2/g')"
+            fi
+            NAME="$(printf '%s' "$NAME" | sed 's/[&"<>|]//g')"
+            if [ -n "$NAME" ]; then
+              sed -i "s|android:label=\"[^\"]*\"|android:label=\"$NAME\"|" android/app/src/main/AndroidManifest.xml
+              echo "App name: $NAME"
+            fi
+          fi
+
+      - name: Network resilience (Maven Central mirror, longer timeouts, retries)
+        run: |
+          # Some downloads (for example Kotlin compiler jars) are redirected to github.com release
+          # pages, which time out on busy days. Use Google's Maven Central mirror when it answers,
+          # and give Gradle longer timeouts and more retries.
+          mkdir -p "$HOME/.gradle/init.d"
+          {
+            echo "systemProp.org.gradle.internal.http.connectionTimeout=180000"
+            echo "systemProp.org.gradle.internal.http.socketTimeout=300000"
+            echo "systemProp.org.gradle.internal.repository.max.retries=8"
+            echo "systemProp.org.gradle.internal.repository.initial.backoff=3000"
+          } >> "$HOME/.gradle/gradle.properties"
+          MIRROR="https://maven-central.storage-download.googleapis.com/maven2/"
+          if curl -fsI --max-time 20 "${MIRROR}org/jetbrains/kotlin/kotlin-stdlib/2.0.0/kotlin-stdlib-2.0.0.pom" >/dev/null; then
+            cat > "$HOME/.gradle/init.d/kgit-mirror.gradle" <<'GRADLE'
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def fix = { repos ->
+            repos.all { r ->
+              if (r instanceof MavenArtifactRepository && r.url != null && r.url.toString().contains('repo.maven.apache.org')) {
+                r.url = mirror
+              }
+            }
+          }
+          gradle.settingsEvaluated { s ->
+            fix(s.pluginManagement.repositories)
+          }
+          gradle.allprojects { p ->
+            fix(p.repositories)
+            fix(p.buildscript.repositories)
+          }
+          GRADLE
+            echo "Using the Maven Central mirror."
+          else
+            echo "Mirror not reachable; using Maven Central directly."
+          fi
+
+      - name: Fetch Gradle with retries (GitHub release downloads sometimes return 504)
+        run: |
+          props=android/gradle/wrapper/gradle-wrapper.properties
+          if [ -f "$props" ]; then
+            url="$(grep '^distributionUrl=' "$props" | head -1 | cut -d= -f2- | sed 's#\\:#:#g')"
+            name="$(basename "$url")"
+            ver="$(echo "$name" | sed -E 's/^gradle-(.*)-(all|bin)\.zip$/\1/')"
+            bin="gradle-${ver}-bin.zip"
+            ok=0
+            for src in "https://downloads.gradle.org/distributions/$bin" "https://services.gradle.org/distributions/$bin" "https://github.com/gradle/gradle-distributions/releases/download/v${ver}/$bin"; do
+              echo "Trying $src"
+              if curl -fL --retry 6 --retry-all-errors --retry-delay 10 --connect-timeout 30 -o "/tmp/$bin" "$src" && unzip -tq "/tmp/$bin" >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
+            done
+            if [ "$ok" = "1" ]; then
+              grep -v '^distributionUrl=\|^distributionSha256Sum=' "$props" > /tmp/gw.properties
+              printf 'distributionUrl=file\\:///tmp/%s\n' "$bin" >> /tmp/gw.properties
+              cp /tmp/gw.properties "$props"
+              echo "Gradle $ver downloaded and used from /tmp/$bin"
+            else
+              echo "::warning::Could not pre-download Gradle; the wrapper will try by itself."
+            fi
+          fi
+
+      - name: Make Gradle fit the runner (memory, workers, swap, NDK and CMake)
+        run: |
+          # Private repositories get a small runner (about 7 GB). Flutter's default
+          # 8 GB Gradle heap makes the runner run out of memory and get shut down.
+          sudo fallocate -l 4G /swapfile || true
+          sudo chmod 600 /swapfile || true
+          sudo mkswap /swapfile >/dev/null 2>&1 || true
+          sudo swapon /swapfile || true
+          touch android/gradle.properties
+          sed -i '/^org\.gradle\.jvmargs=/d;/^org\.gradle\.workers\.max=/d;/^org\.gradle\.daemon=/d;/^kotlin\.daemon\.jvmargs=/d;/^org\.gradle\.parallel=/d' android/gradle.properties
+          {
+            echo "org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -XX:+HeapDumpOnOutOfMemoryError"
+            echo "kotlin.daemon.jvmargs=-Xmx1g"
+            echo "org.gradle.workers.max=2"
+            echo "org.gradle.parallel=false"
+            echo "org.gradle.daemon=false"
+          } >> android/gradle.properties
+          # Download the native tools now, so the build itself does not stall on them.
+          SDKM="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKM" ]; then
+            yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+            "$SDKM" "cmake;3.22.1" "ndk;28.2.13676358" >/dev/null 2>&1 || true
+          fi
+          free -m | head -2
+
+      - name: Wire Android permissions (app_permissions.txt, or detected from pubspec.yaml)
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          DEPS = {
+              "local_auth": ["android.permission.USE_BIOMETRIC"],
+              "flutter_local_notifications": ["android.permission.POST_NOTIFICATIONS", "android.permission.VIBRATE", "android.permission.RECEIVE_BOOT_COMPLETED"],
+              "awesome_notifications": ["android.permission.POST_NOTIFICATIONS", "android.permission.VIBRATE"],
+              "firebase_messaging": ["android.permission.POST_NOTIFICATIONS"],
+              "workmanager": ["android.permission.RECEIVE_BOOT_COMPLETED", "android.permission.WAKE_LOCK"],
+              "wakelock_plus": ["android.permission.WAKE_LOCK"],
+              "vibration": ["android.permission.VIBRATE"],
+              "geolocator": ["android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"],
+              "location": ["android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"],
+              "camera": ["android.permission.CAMERA", "android.permission.RECORD_AUDIO"],
+              "mobile_scanner": ["android.permission.CAMERA"],
+              "qr_code_scanner": ["android.permission.CAMERA"],
+              "record": ["android.permission.RECORD_AUDIO"],
+              "flutter_contacts": ["android.permission.READ_CONTACTS"],
+              "flutter_phone_direct_caller": ["android.permission.CALL_PHONE"],
+              "flutter_blue_plus": ["android.permission.BLUETOOTH_CONNECT", "android.permission.BLUETOOTH_SCAN"],
+              "nfc_manager": ["android.permission.NFC"],
+              "connectivity_plus": ["android.permission.ACCESS_NETWORK_STATE"],
+              "open_filex": ["android.permission.REQUEST_INSTALL_PACKAGES"],
+              "ota_update": ["android.permission.REQUEST_INSTALL_PACKAGES"],
+              "http": ["android.permission.INTERNET"],
+              "dio": ["android.permission.INTERNET"],
+              "webview_flutter": ["android.permission.INTERNET"],
+              "flutter_inappwebview": ["android.permission.INTERNET"],
+              "firebase_core": ["android.permission.INTERNET"],
+              "supabase_flutter": ["android.permission.INTERNET"],
+          }
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          content = manifest.read_text(encoding="utf-8")
+          chosen = []
+          listed = Path("app_permissions.txt")
+          if listed.exists():
+              source = "app_permissions.txt"
+              for line in listed.read_text(encoding="utf-8").splitlines():
+                  line = line.strip()
+                  if line and not line.startswith("#"):
+                      chosen.append(line if "." in line else "android.permission." + line)
+          else:
+              source = "pubspec.yaml (there is no app_permissions.txt)"
+              chosen.append("android.permission.INTERNET")
+              pub = Path("pubspec.yaml").read_text(encoding="utf-8") if Path("pubspec.yaml").exists() else ""
+              for pkg, perms in DEPS.items():
+                  if re.search(r'^\s{2}' + re.escape(pkg) + r'\s*:', pub, re.M):
+                      chosen.extend(perms)
+          chosen = list(dict.fromkeys(chosen))
+          added = []
+          for perm in chosen:
+              if 'android:name="' + perm + '"' not in content:
+                  m = re.search(r'<manifest\b[^>]*>', content)
+                  if not m:
+                      raise SystemExit("Could not find the <manifest> tag.")
+                  content = content[:m.end()] + '\n    <uses-permission android:name="' + perm + '"/>' + content[m.end():]
+                  added.append(perm)
+          manifest.write_text(content, encoding="utf-8")
+          print("Permissions from", source)
+          for perm in chosen:
+              print(("  added    " if perm in added else "  present  ") + perm)
+          if "android.permission.USE_BIOMETRIC" in chosen:
+              # The fingerprint prompt needs a FragmentActivity and an AppCompat theme.
+              for f in Path("android/app/src/main").rglob("MainActivity.*"):
+                  if f.suffix in (".kt", ".java"):
+                      t = f.read_text(encoding="utf-8")
+                      n = re.sub(r'\bFlutterActivity\b', 'FlutterFragmentActivity', t)
+                      if n != t:
+                          f.write_text(n, encoding="utf-8")
+                          print("Fingerprint: patched", f)
+              for f in Path("android/app/src/main/res").glob("values*/styles.xml"):
+                  t = f.read_text(encoding="utf-8")
+                  n = t.replace("@android:style/Theme.Light.NoTitleBar", "Theme.AppCompat.Light.NoActionBar")
+                  n = n.replace("@android:style/Theme.Black.NoTitleBar", "Theme.AppCompat.NoActionBar")
+                  if n != t:
+                      f.write_text(n, encoding="utf-8")
+                      print("Fingerprint: patched", f)
+          PYCODE
+
+      - name: Wire AdMob (app_admob_id.txt holds the AdMob App ID)
+        run: |
+          if [ ! -f app_admob_id.txt ]; then
+            if grep -q google_mobile_ads pubspec.yaml; then
+              echo "::error::This app uses google_mobile_ads but app_admob_id.txt is missing. Put your AdMob App ID (ca-app-pub-123~456) in that file."
+              exit 1
+            fi
+            echo 'No AdMob in this app. Skipping.'
+            exit 0
+          fi
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          lines = [l.strip() for l in Path("app_admob_id.txt").read_text(encoding="utf-8").splitlines() if l.strip()]
+          app_id = lines[0] if lines else ""
+          if not re.fullmatch(r"ca-app-pub-\d+~\d+", app_id):
+              raise SystemExit("app_admob_id.txt must hold an AdMob App ID like ca-app-pub-1234567890123456~1234567890")
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          content = manifest.read_text(encoding="utf-8")
+          if "com.google.android.gms.ads.APPLICATION_ID" in content:
+              print("AdMob App ID already in the manifest.")
+          else:
+              tag = '    <meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="' + app_id + '"/>\n'
+              if "</application>" not in content:
+                  raise SystemExit("Could not find </application> in the manifest.")
+              content = content.replace("</application>", tag + "    </application>", 1)
+              manifest.write_text(content, encoding="utf-8")
+              print("Added the AdMob App ID to the manifest.")
+          PYCODE
+
+      - name: Set Android compile SDK to API 36
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+
+          candidates = [
+              Path("android/app/build.gradle.kts"),
+              Path("android/app/build.gradle"),
+          ]
+          gradle_file = next((path for path in candidates if path.is_file()), None)
+          if gradle_file is None:
+              raise SystemExit("Android app Gradle file was not found.")
+
+          content = gradle_file.read_text(encoding="utf-8")
+          patterns = [
+              (r'(?m)^(\s*compileSdk\s*=\s*)flutter\.compileSdkVersion\s*$', r'\g<1>36'),
+              (r'(?m)^(\s*compileSdkVersion\s+)flutter\.compileSdkVersion\s*$', r'\g<1>36'),
+              (r'(?m)^(\s*compileSdk\s+)flutter\.compileSdkVersion\s*$', r'\g<1>36'),
+          ]
+          updated = content
+          for pattern, replacement in patterns:
+              updated, count = re.subn(pattern, replacement, updated, count=1)
+              if count:
+                  break
+          if updated == content:
+              if re.search(r'(?m)^\s*compileSdk(?:Version)?\s*(?:=\s*)?36\s*$', content):
+                  print(f"Android compile SDK is already API 36 in {gradle_file}.")
+              else:
+                  raise SystemExit(f"Could not safely locate Flutter compileSdk setting in {gradle_file}.")
+          else:
+              gradle_file.write_text(updated, encoding="utf-8")
+              print(f"Set Android compile SDK to API 36 in {gradle_file}.")
+          PYCODE
+
+      - name: Enable core library desugaring (only when the app needs it)
+        run: |
+          if ! grep -q flutter_local_notifications pubspec.yaml; then echo 'Not needed.'; exit 0; fi
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          kts = Path("android/app/build.gradle.kts")
+          groovy = Path("android/app/build.gradle")
+          if kts.is_file():
+              f, is_kts = kts, True
+          elif groovy.is_file():
+              f, is_kts = groovy, False
+          else:
+              raise SystemExit("android/app build.gradle(.kts) not found.")
+          content = f.read_text(encoding="utf-8")
+          if 'oreLibraryDesugaring' in content:
+              print("Desugaring already enabled.")
+          else:
+              m = re.search(r'compileOptions\s*\{', content)
+              if not m:
+                  raise SystemExit("Could not find compileOptions in " + str(f))
+              flag = "isCoreLibraryDesugaringEnabled = true" if is_kts else "coreLibraryDesugaringEnabled true"
+              content = content[:m.end()] + "\n        " + flag + content[m.end():]
+              dep = ('\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
+                     if is_kts else
+                     "\ndependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'\n}\n")
+              content += dep
+              f.write_text(content, encoding="utf-8")
+              print("Enabled core library desugaring in " + str(f))
+          PYCODE
+
+      - name: Install signing key (only when all four secrets are set)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            mkdir -p "$RUNNER_TEMP/kgit-signing"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/kgit-signing/release.jks"
+            test -s "$RUNNER_TEMP/kgit-signing/release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/kgit-signing/release.jks" >> "$GITHUB_ENV"
+            echo "KGIT_SIGNED=true" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Signing secrets are not all set. This build is NOT signed with your release key."
+          fi
+
+      - name: AAB needs the real release key
+        if: ${{ inputs.build_type == 'aab' || inputs.build_type == 'both' }}
+        env:
+          KEY_KIND: ${{ secrets.ANDROID_KEYSTORE_KIND }}
+        run: |
+          if [ "${KGIT_SIGNED:-}" != "true" ]; then
+            echo "::error::An AAB for Google Play must be signed with your real release key, but the four signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are not all set. Open Release Signing in K-Git Studio, add them, then build again. An APK can still be built without them for testing."
+            exit 1
+          fi
+          if [ "${KEY_KIND:-}" = "test" ]; then
+            echo "::error::The signing key in this repository is a TEST key (its password is the package name). It must never be used for Google Play. Create a release key or upload your own in Release Signing, then build the AAB again."
+            exit 1
+          fi
+          echo "Release key found. Building the AAB with it."
+
+      - name: Configure release signing
+        if: ${{ env.KGIT_SIGNED == 'true' }}
+        run: |
+          python3 - <<'PYCODE'
+          #!/usr/bin/env python3
+          """Configure the generated Android module to use K-Git Studio's CI keystore."""
+          from pathlib import Path
+          import re
+
+
+          def matching_brace(text: str, open_pos: int) -> int:
+              depth = 0
+              quote = None
+              escaped = False
+              line_comment = False
+              block_comment = False
+              i = open_pos
+              while i < len(text):
+                  ch = text[i]
+                  nxt = text[i + 1] if i + 1 < len(text) else ""
+                  if line_comment:
+                      if ch == "\n": line_comment = False
+                  elif block_comment:
+                      if ch == "*" and nxt == "/":
+                          block_comment = False; i += 1
+                  elif quote:
+                      if escaped: escaped = False
+                      elif ch == "\\": escaped = True
+                      elif ch == quote: quote = None
+                  else:
+                      if ch == "/" and nxt == "/": line_comment = True; i += 1
+                      elif ch == "/" and nxt == "*": block_comment = True; i += 1
+                      elif ch in ("'", '"'): quote = ch
+                      elif ch == "{": depth += 1
+                      elif ch == "}":
+                          depth -= 1
+                          if depth == 0: return i
+                  i += 1
+              raise SystemExit("ERROR: Unbalanced braces in Android Gradle file.")
+
+
+          def find_block(text: str, name: str, start: int = 0):
+              m = re.search(r"(?m)^([ \t]*)" + re.escape(name) + r"\s*\{", text[start:])
+              if not m: return None
+              brace = start + m.end() - 1
+              return start + m.start(), brace, matching_brace(text, brace), m.group(1)
+
+          candidates = [Path("android/app/build.gradle.kts"), Path("android/app/build.gradle")]
+          gradle = next((p for p in candidates if p.is_file()), None)
+          if gradle is None:
+              raise SystemExit("ERROR: Android Gradle file not found.")
+
+          text = gradle.read_text(encoding="utf-8")
+          is_kts = gradle.suffix == ".kts"
+          android = find_block(text, "android")
+          if android is None:
+              raise SystemExit("ERROR: Could not find android { } block.")
+
+          # Remove any previous kgitRelease signingConfigs block so reruns are idempotent.
+          while True:
+              android = find_block(text, "android")
+              found = find_block(text[android[1] + 1:android[2]], "signingConfigs")
+              if not found: break
+              start = android[1] + 1 + found[0]
+              end = android[1] + 1 + found[2] + 1
+              text = text[:start] + text[end:]
+
+          android = find_block(text, "android")
+          indent = android[3] + "    "
+          if is_kts:
+              signing = (
+                  f'{indent}signingConfigs {{\n'
+                  f'{indent}    create("kgitRelease") {{\n'
+                  f'{indent}        val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")\n'
+                  f'{indent}            ?: error("ANDROID_KEYSTORE_PATH is missing")\n'
+                  f'{indent}        storeFile = file(ksPath)\n'
+                  f'{indent}        storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")\n'
+                  f'{indent}            ?: error("ANDROID_KEYSTORE_PASSWORD is missing")\n'
+                  f'{indent}        keyAlias = System.getenv("ANDROID_KEY_ALIAS")\n'
+                  f'{indent}            ?: error("ANDROID_KEY_ALIAS is missing")\n'
+                  f'{indent}        keyPassword = System.getenv("ANDROID_KEY_PASSWORD")\n'
+                  f'{indent}            ?: error("ANDROID_KEY_PASSWORD is missing")\n'
+                  f'{indent}    }}\n'
+                  f'{indent}}}\n\n'
+              )
+              release_line = f'{indent}        signingConfig = signingConfigs.getByName("kgitRelease")'
+          else:
+              signing = (
+                  f'{indent}signingConfigs {{\n'
+                  f'{indent}    kgitRelease {{\n'
+                  f'{indent}        storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))\n'
+                  f'{indent}        storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")\n'
+                  f'{indent}        keyAlias System.getenv("ANDROID_KEY_ALIAS")\n'
+                  f'{indent}        keyPassword System.getenv("ANDROID_KEY_PASSWORD")\n'
+                  f'{indent}    }}\n'
+                  f'{indent}}}\n\n'
+              )
+              release_line = f'{indent}        signingConfig signingConfigs.kgitRelease'
+
+          # Insert signing config immediately inside android block.
+          insert_at = android[1] + 1
+          text = text[:insert_at] + "\n" + signing + text[insert_at:]
+
+          android = find_block(text, "android")
+          build_types = find_block(text[android[1] + 1:android[2]], "buildTypes")
+          if build_types is None:
+              raise SystemExit("ERROR: Could not find buildTypes { } inside android block.")
+          bt_start = android[1] + 1 + build_types[0]
+          bt_open = android[1] + 1 + build_types[1]
+          bt_close = android[1] + 1 + build_types[2]
+          release = find_block(text[bt_open + 1:bt_close], "release")
+          if release is None:
+              raise SystemExit("ERROR: Could not find release { } inside buildTypes.")
+          rel_open = bt_open + 1 + release[1]
+          rel_close = bt_open + 1 + release[2]
+          body = text[rel_open + 1:rel_close]
+          # Replace any existing release signingConfig line, regardless of debug/release name.
+          body = re.sub(r"(?m)^\s*signingConfig\s*(?:=.*|\S.*)$", "", body)
+          body = "\n" + release_line + body
+          text = text[:rel_open + 1] + body + text[rel_close:]
+          gradle.write_text(text, encoding="utf-8")
+          print(f"Configured persistent K-Git Studio release signing in {gradle}")
+          PYCODE
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Generate launcher icons (assets/icon/app_icon.png first, then pubspec settings)
+        run: |
+          set -euo pipefail
+          if [ -f assets/icon/app_icon.png ]; then
+            echo "Using assets/icon/app_icon.png as the app icon."
+            printf 'flutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "assets/icon/app_icon.png"\n  min_sdk_android: 21\n' > flutter_launcher_icons.yaml
+            flutter pub add --dev flutter_launcher_icons
+            dart run flutter_launcher_icons
+            # The file must be named flutter_launcher_icons.yaml. A name such as
+            # flutter_launcher_icons-kgit.yaml makes the tool treat it as a build flavor and write
+            # the icons to a folder that is never used, which left the default Flutter icon.
+            # A template can ship an adaptive icon (mipmap-anydpi-v26) or point the
+            # manifest at another icon name. Both would hide the new icon.
+            # Remove every adaptive-icon definition (any mipmap-anydpi* folder, any drawable) so Android
+            # uses the PNG icons that were just generated.
+            find android/app/src/main/res -path '*mipmap-anydpi*' -name 'ic_launcher*.xml' -delete 2>/dev/null || true
+            find android/app/src/main/res -name 'ic_launcher_foreground*' -delete 2>/dev/null || true
+            find android/app/src/main/res -name 'ic_launcher_background*' -delete 2>/dev/null || true
+            echo 'Launcher icon files now in the project:'
+            find android/app/src/main/res -name 'ic_launcher*' | sort
+            if [ -f android/app/src/main/AndroidManifest.xml ]; then
+              sed -i -E 's#android:icon="@[a-z]+/[A-Za-z0-9_]+"#android:icon="@mipmap/ic_launcher"#' android/app/src/main/AndroidManifest.xml
+              sed -i -E 's#android:roundIcon="@[a-z]+/[A-Za-z0-9_]+"#android:roundIcon="@mipmap/ic_launcher"#' android/app/src/main/AndroidManifest.xml
+            fi
+          elif grep -q '^flutter_launcher_icons:' pubspec.yaml; then
+            IMG="$(grep -m1 -E '^[[:space:]]+image_path:' pubspec.yaml | sed -E 's/^[^:]+:[[:space:]]*//;s/["'"'"']//g' | tr -d '\r')"
+            if [ -z "$IMG" ] || [ ! -f "$IMG" ]; then
+              echo "::warning::Icon image '$IMG' was not found. The default Flutter icon is used."
+              exit 0
+            fi
+            grep -qE '^[[:space:]]+flutter_launcher_icons:' pubspec.yaml || flutter pub add --dev flutter_launcher_icons
+            dart run flutter_launcher_icons
+          else
+            echo 'No icon settings in pubspec.yaml and no assets/icon/app_icon.png. The default Flutter icon is used.'
+          fi
+
+      # Flutter plugins are separate Gradle subprojects. Updating only :app does
+      # not update a plugin module such as :file_picker, which can keep API 34.
+      - name: Set Android plugin modules to compile SDK 36
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import os
+          import re
+
+          pub_cache = Path(os.environ.get("PUB_CACHE", Path.home() / ".pub-cache"))
+          package_root = pub_cache / "hosted" / "pub.dev"
+          if not package_root.is_dir():
+              raise SystemExit(f"Pub package cache not found: {package_root}")
+
+          pattern = re.compile(
+              r"(?m)^(\s*compileSdk(?:Version)?\s*(?:=\s*)?)"
+              r"(?:flutter\.compileSdkVersion|[0-9]+)(\s*(?://.*)?)$"
+          )
+          # Keep Path objects for the verification below.
+          changed: list[Path] = []
+          for gradle_file in package_root.glob("*/android/build.gradle*"):
+              if gradle_file.suffix not in {".gradle", ".kts"}:
+                  continue
+              original = gradle_file.read_text(encoding="utf-8")
+              updated, count = pattern.subn(r"\g<1>36\g<2>", original)
+              # AGP 9 refuses the old default ProGuard file that some plugins still name.
+              fixed = updated.replace("proguard-android.txt", "proguard-android-optimize.txt")
+              if fixed != updated:
+                  updated = fixed
+                  count += 1
+              if count:
+                  gradle_file.write_text(updated, encoding="utf-8")
+                  changed.append(gradle_file)
+
+          lock = Path("pubspec.lock")
+          uses_file_picker = lock.is_file() and re.search(r"(?m)^  file_picker:", lock.read_text(encoding="utf-8")) is not None
+          if uses_file_picker:
+              candidates = list(package_root.glob("file_picker-*/android/build.gradle*"))
+              ok = any(
+                  re.search(r"(?m)^\s*compileSdk(?:Version)?\s*(?:=\s*)?36\b", p.read_text(encoding="utf-8"))
+                  for p in candidates
+              )
+              if not candidates:
+                  # Newer file_picker versions keep the Android code in android_file_picker,
+                  # which is patched above with every other plugin.
+                  print("file_picker has no Android module of its own. Nothing to verify.")
+              elif not ok:
+                  raise SystemExit("Could not set or verify file_picker compileSdk 36.")
+              else:
+                  print("Verified file_picker Android module uses compileSdk 36.")
+          else:
+              print("This project does not use file_picker. Nothing to verify.")
+
+          print(f"Updated {len(changed)} Flutter plugin Android Gradle file(s) to compileSdk 36.")
+          for item in changed:
+              print(f"  - {item}")
+          PYCODE
+
+      - name: Check the AdMob App ID is in the manifest
+        run: |
+          if grep -q google_mobile_ads pubspec.yaml; then
+            if ! grep -q "com.google.android.gms.ads.APPLICATION_ID" android/app/src/main/AndroidManifest.xml; then
+              echo "::error::google_mobile_ads is in this app but the AdMob App ID is not in AndroidManifest.xml. The app would close right after opening. Stopping the build."
+              exit 1
+            fi
+            echo "AdMob App ID is in the manifest."
+          fi
+
+      - name: Analyze (non-blocking)
+        run: flutter analyze
+        continue-on-error: true
+
+      - name: Build APK
+        if: ${{ inputs.build_type == 'apk' || inputs.build_type == 'both' }}
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -u +e
+          set -o pipefail
+          case "${{ inputs.apk_abi }}" in
+            arm64-v8a) ABI_ARGS="--target-platform android-arm64" ;;
+            armeabi-v7a) ABI_ARGS="--target-platform android-arm" ;;
+            x86_64) ABI_ARGS="--target-platform android-x64" ;;
+            *) ABI_ARGS="" ;;
+          esac
+          # Retry only when the failure looks like a network or repository problem.
+          for attempt in 1 2 3; do
+            flutter build apk --release $ABI_ARGS --build-number "$GITHUB_RUN_NUMBER" 2>&1 | tee /tmp/kgit_build_attempt.log
+            code=${PIPESTATUS[0]}
+            [ "$code" -eq 0 ] && exit 0
+            if grep -Eqi "Could not resolve|Could not find|Could not GET|timed out|Read timed out|Connection reset|Connection refused|Premature end|502 Bad Gateway|503 Service|504 Gateway|Received status code 5" /tmp/kgit_build_attempt.log && [ "$attempt" -lt 3 ]; then
+              echo "::warning::Attempt $attempt failed with a network-type error. Retrying in 60 seconds."
+              sleep 60
+            else
+              exit "$code"
+            fi
+          done
+
+      - name: Build AAB
+        if: ${{ inputs.build_type == 'aab' || inputs.build_type == 'both' }}
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -u +e
+          set -o pipefail
+          # Retry only when the failure looks like a network or repository problem.
+          for attempt in 1 2 3; do
+            flutter build appbundle --release --build-number "$GITHUB_RUN_NUMBER" 2>&1 | tee /tmp/kgit_build_attempt.log
+            code=${PIPESTATUS[0]}
+            [ "$code" -eq 0 ] && exit 0
+            if grep -Eqi "Could not resolve|Could not find|Could not GET|timed out|Read timed out|Connection reset|Connection refused|Premature end|502 Bad Gateway|503 Service|504 Gateway|Received status code 5" /tmp/kgit_build_attempt.log && [ "$attempt" -lt 3 ]; then
+              echo "::warning::Attempt $attempt failed with a network-type error. Retrying in 60 seconds."
+              sleep 60
+            else
+              exit "$code"
+            fi
+          done
+
+      - name: Name the files after the app
+        run: |
+          set -euo pipefail
+          NAME="$(head -n1 app_name.txt 2>/dev/null | tr -d '\r' || true)"
+          [ -n "$NAME" ] || NAME="${GITHUB_REPOSITORY#*/}"
+          SLUG="$(printf '%s' "$NAME" | sed 's/[^A-Za-z0-9._-]/-/g;s/--*/-/g;s/^-//;s/-$//')"
+          [ -n "$SLUG" ] || SLUG="app"
+          echo "APP_SLUG=$SLUG" >> "$GITHUB_ENV"
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          AAB=build/app/outputs/bundle/release/app-release.aab
+          if [ -f "$APK" ]; then cp "$APK" "build/app/outputs/flutter-apk/$SLUG.apk"; fi
+          if [ -f "$AAB" ]; then cp "$AAB" "build/app/outputs/bundle/release/$SLUG.aab"; fi
+
+      - name: Upload APK
+        if: ${{ inputs.build_type == 'apk' || inputs.build_type == 'both' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_SLUG }}-apk
+          path: build/app/outputs/flutter-apk/${{ env.APP_SLUG }}.apk
+          retention-days: 14
+
+      - name: Upload AAB
+        if: ${{ inputs.build_type == 'aab' || inputs.build_type == 'both' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_SLUG }}-aab
+          path: build/app/outputs/bundle/release/${{ env.APP_SLUG }}.aab
+          retention-days: 14
+
+      - name: Verify APK signature
+        if: ${{ env.KGIT_SIGNED == 'true' && (inputs.build_type == 'apk' || inputs.build_type == 'both') }}
+        run: |
+          set -euo pipefail
+          APKSIGNER="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)/apksigner"
+          "$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Show which key signed this build
+        if: ${{ always() }}
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ "${KGIT_SIGNED:-}" = "true" ] && [ -n "${ANDROID_KEYSTORE_PATH:-}" ] && [ -f "$ANDROID_KEYSTORE_PATH" ]; then
+            KT="$(keytool -list -v -keystore "$ANDROID_KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" 2>/dev/null || true)"
+            SHA1="$(printf '%s\n' "$KT" | grep -m1 'SHA1:' | sed 's/^ *//' || true)"
+            FP="$(printf '%s\n' "$KT" | grep -m1 'SHA256:' | sed 's/^ *//' || true)"
+            echo "Signed with your permanent release key."
+            echo "$SHA1"
+            echo "$FP"
+            {
+              echo "### Signing"
+              echo "Signed with your permanent release key."
+              echo "\`$SHA1\`"
+              echo "\`$FP\`"
+              echo "Every update must show the same fingerprints."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::This build is NOT signed with a permanent release key. Google Play will not accept it as an update."
+            echo "### Signing" >> "$GITHUB_STEP_SUMMARY"
+            echo "NOT signed with a permanent key. Add the four ANDROID_ secrets in Release Signing Setup." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Publish GitHub pre-release
+        if: ${{ inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find . -path '*/build/*outputs*' \( -name '*.apk' -o -name '*.aab' \) -not -name 'app-release.*' -not -path './.git/*')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No APK or AAB files were found to publish."
+            exit 1
+          fi
+          gh release create "build-${GITHUB_RUN_NUMBER}" "${files[@]}" \
+            --title "Build ${GITHUB_RUN_NUMBER}" \
+            --notes "Built by K-Git Studio from ${GITHUB_SHA::7}" \
+            --target "$GITHUB_SHA" --prerelease
+
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/kgit-signing"
