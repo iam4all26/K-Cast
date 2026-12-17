@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../theme/app_theme.dart';
 import 'home_screen.dart';
@@ -34,23 +35,26 @@ class _SplashScreenState extends State<SplashScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.white,
-      body: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Image.asset('assets/icon/app_icon.png', width: 220, height: 220),
-            const SizedBox(height: 16),
-            const Text(
-              'One Screen. Multiple Phones.',
-              style: TextStyle(
-                color: AppColors.surface,
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.dark,
+      child: Scaffold(
+        backgroundColor: Colors.white,
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Image.asset('assets/icon/app_icon.png', width: 220, height: 220),
+              const SizedBox(height: 16),
+              const Text(
+                'One Screen. Multiple Phones.',
+                style: TextStyle(
+                  color: AppColors.surface,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

@@ -11,7 +11,7 @@ class KCastApp extends StatelessWidget {
     return MaterialApp(
       title: 'K-Cast',
       debugShowCheckedModeBanner: false,
-      theme: AppTheme.dark(),
+      theme: AppTheme.light(),
       home: const SplashScreen(),
     );
   }
