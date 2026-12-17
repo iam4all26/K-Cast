@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:kcast_native/kcast_native.dart';
 
 import '../models/broadcast_config.dart';
 import '../models/connection_mode.dart';
@@ -21,10 +22,17 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   Timer? _timer;
   int _seconds = 0;
   bool _paused = false;
+  StreamSubscription<CaptureEvent>? _sub;
+  bool _capturing = false;
+  int _fps = 0;
+  int _w = 0;
+  int _h = 0;
 
   @override
   void initState() {
     super.initState();
+    _sub = KcastNative.events().listen(_onEvent);
+    _loadStatus();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!_paused && mounted) {
         setState(() => _seconds++);
@@ -35,6 +43,8 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   @override
   void dispose() {
     _timer?.cancel();
+    _sub?.cancel();
+    KcastNative.stopCapture();
     super.dispose();
   }
 
@@ -45,6 +55,39 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     final m = (_seconds % 3600) ~/ 60;
     final s = _seconds % 60;
     return '${_two(h)}:${_two(m)}:${_two(s)}';
+  }
+
+  Future<void> _loadStatus() async {
+    final s = await KcastNative.status();
+    if (!mounted) return;
+    setState(() {
+      _capturing = s.capturing;
+      _w = s.width;
+      _h = s.height;
+    });
+  }
+
+  void _onEvent(CaptureEvent e) {
+    if (!mounted) return;
+    if (e.type == 'stopped') {
+      // Stopped from the notification or by Android.
+      Navigator.of(context).popUntil((route) => route.isFirst);
+      return;
+    }
+    if (e.type == 'started' || e.type == 'stats') {
+      setState(() {
+        _capturing = true;
+        _fps = e.fps;
+        _w = e.width;
+        _h = e.height;
+      });
+    }
+  }
+
+  Future<void> _stop() async {
+    await KcastNative.stopCapture();
+    if (!mounted) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
   }
 
   void _openViewers() {
@@ -118,12 +161,26 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                 colors: [Color(0xFF1E1B4B), Color(0xFF5B21B6)],
               ),
             ),
-            child: const Column(
+            child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.cast_connected, color: Colors.white, size: 46),
-                SizedBox(height: 8),
-                Text('Screen preview', style: TextStyle(color: Colors.white70)),
+                Icon(
+                  _capturing ? Icons.cast_connected : Icons.cast,
+                  color: Colors.white,
+                  size: 46,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  _capturing ? 'Screen capture is running' : 'Starting capture...',
+                  style: const TextStyle(color: Colors.white),
+                ),
+                if (_capturing) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    '$_w x $_h  •  $_fps frames/s',
+                    style: const TextStyle(color: Colors.white70, fontSize: 13),
+                  ),
+                ],
               ],
             ),
           ),
@@ -180,8 +237,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                 label: 'Stop',
                 background: AppColors.red,
                 iconColor: Colors.white,
-                onTap: () =>
-                    Navigator.of(context).popUntil((route) => route.isFirst),
+                onTap: _stop,
               ),
               _RoundAction(
                 icon: Icons.settings_outlined,
@@ -200,8 +256,9 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
           ),
           const SizedBox(height: 18),
           const PreviewNote(
-            'Preview build: screen capture and streaming are not connected '
-            'yet. Viewer and speed values are placeholders.',
+            'Your screen is being captured on this phone. Frames only update '
+            'when the screen changes. Streaming to viewers arrives in the '
+            'next steps, so viewer and speed values are placeholders.',
           ),
         ],
       ),

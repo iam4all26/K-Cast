@@ -1,0 +1,40 @@
+group = 'com.kainuwa.kcast_native'
+version = '1.0'
+
+rootProject.allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+apply plugin: 'com.android.library'
+// With built-in Kotlin (AGP 9 + android.builtInKotlin=true) the Kotlin plugin
+// must not be applied again. Otherwise apply it as usual.
+if (project.findProperty('android.builtInKotlin')?.toString() != 'true') {
+    apply plugin: 'kotlin-android'
+}
+
+android {
+    namespace = 'com.kainuwa.kcast_native'
+    compileSdk = 36
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main.java.srcDirs += 'src/main/kotlin'
+    }
+
+    defaultConfig {
+        minSdk = 21
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}

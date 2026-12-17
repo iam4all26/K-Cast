@@ -1,14 +1,48 @@
 import 'package:flutter/material.dart';
+import 'package:kcast_native/kcast_native.dart';
 
 import '../models/broadcast_config.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 import 'live_broadcast_screen.dart';
 
-class CastingPermissionScreen extends StatelessWidget {
+class CastingPermissionScreen extends StatefulWidget {
   const CastingPermissionScreen({super.key, required this.config});
 
   final BroadcastConfig config;
+
+  @override
+  State<CastingPermissionScreen> createState() =>
+      _CastingPermissionScreenState();
+}
+
+class _CastingPermissionScreenState extends State<CastingPermissionScreen> {
+  bool _busy = false;
+
+  Future<void> _grant() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final messenger = ScaffoldMessenger.of(context);
+    final navigator = Navigator.of(context);
+
+    // Android 13+ needs notification permission so the broadcast
+    // notification is visible. Capture can still start if it is refused.
+    await KcastNative.requestNotificationPermission();
+    final error = await KcastNative.startCapture();
+    if (!mounted) return;
+
+    if (error != null) {
+      messenger.showSnackBar(SnackBar(content: Text(error)));
+      // Permission denied or failed: return to Home.
+      navigator.popUntil((route) => route.isFirst);
+      return;
+    }
+    navigator.pushReplacement(
+      MaterialPageRoute<void>(
+        builder: (_) => LiveBroadcastScreen(config: widget.config),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -58,23 +92,19 @@ class CastingPermissionScreen extends StatelessWidget {
                   icon: Icons.lock_outline,
                   text: 'Your screen will be shared with connected viewers only.',
                 ),
+                Divider(height: 22),
+                _InfoRow(
+                  icon: Icons.notifications_active_outlined,
+                  text: 'A notification stays visible while you broadcast.',
+                ),
               ],
             ),
           ),
-          const SizedBox(height: 12),
-          const PreviewNote(
-            'Preview build: the real Android capture prompt is added in the '
-            'next step.',
-          ),
           const SizedBox(height: 20),
           GradientButton(
-            label: 'Grant Permission',
+            label: _busy ? 'Starting...' : 'Grant Permission',
             icon: Icons.shield_outlined,
-            onPressed: () => Navigator.of(context).pushReplacement(
-              MaterialPageRoute<void>(
-                builder: (_) => LiveBroadcastScreen(config: config),
-              ),
-            ),
+            onPressed: _busy ? null : _grant,
           ),
         ],
       ),
