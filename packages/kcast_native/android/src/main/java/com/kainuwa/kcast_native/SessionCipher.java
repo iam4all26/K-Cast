@@ -48,6 +48,36 @@ public final class SessionCipher {
         return bb.array();
     }
 
+    private static byte[] nonceAt(long seq) {
+        ByteBuffer bb = ByteBuffer.allocate(12);
+        bb.putInt(1); // different nonce space from the in-order counter above
+        bb.putLong(seq);
+        return bb.array();
+    }
+
+    /**
+     * For datagrams, which can be lost or arrive out of order: the caller gives a
+     * number that is never used twice. The type and timestamp are still authenticated.
+     */
+    public byte[] sealAt(int type, long pts, byte[] plain, long seq) {
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(128, nonceAt(seq)));
+            c.updateAAD(aad(type, pts));
+            return c.doFinal(plain);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Throws if the datagram data was changed or belongs to another number. */
+    public byte[] openAt(int type, long pts, byte[] sealed, long seq) throws GeneralSecurityException {
+        Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, nonceAt(seq)));
+        c.updateAAD(aad(type, pts));
+        return c.doFinal(sealed);
+    }
+
     private static byte[] aad(int type, long pts) {
         ByteBuffer bb = ByteBuffer.allocate(9);
         bb.put((byte) type);

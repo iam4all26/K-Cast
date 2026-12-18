@@ -8,8 +8,12 @@ import android.view.Surface
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetSocketAddress
+import java.net.PortUnreachableException
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
@@ -36,6 +40,14 @@ class ViewerSession(
     @Volatile
     private var freeInputs = LinkedBlockingQueue<Int>()
     private var outSurface: Surface? = null
+
+    /** Secret for the UDP video path; null if the broadcaster only offers TCP. */
+    private var udpToken: ByteArray? = null
+    private var udpSocket: DatagramSocket? = null
+
+    /** SPS/PPS last given to the decoder (it is repeated inside every key frame). */
+    @Volatile
+    private var lastConfig: ByteArray? = null
 
     @Volatile
     private var closed = false
@@ -116,6 +128,11 @@ class ViewerSession(
             val size = String(first9.data).split(" ")
             width = size[0].toInt()
             height = size[1].toInt()
+            udpToken = try {
+                if (size.size >= 3) Srp.unhex(size[2]).takeIf { it.size == UdpVideo.TOKEN_BYTES } else null
+            } catch (e: Exception) {
+                null
+            }
             s.soTimeout = 0
             return null
         } catch (e: Exception) {
@@ -145,6 +162,160 @@ class ViewerSession(
         outSurface = surface
         codec = createDecoder(surface)
         Thread({ readLoop() }, "kcast-viewer-read").start()
+        val token = udpToken
+        if (token != null) {
+            Thread({ udpLoop(token) }, "kcast-viewer-udp").start()
+        }
+    }
+
+    private fun sendUdp(sock: DatagramSocket, data: ByteArray) {
+        try {
+            sock.send(DatagramPacket(data, data.size))
+        } catch (e: IOException) {
+            // Network briefly unavailable: it is repeated soon.
+        }
+    }
+
+    /**
+     * Receives the video over UDP (the normal path), asks for missing pieces,
+     * reports loss, and drops frames that cannot be completed in time. If the
+     * broadcaster never answers, the same video arrives over TCP instead.
+     */
+    private fun udpLoop(token: ByteArray) {
+        val c = cipher ?: return
+        val sock: DatagramSocket
+        try {
+            sock = DatagramSocket()
+            try {
+                sock.receiveBufferSize = 1 shl 20
+            } catch (e: Exception) {
+                // Keep the default.
+            }
+            sock.connect(InetSocketAddress(host, port))
+            sock.soTimeout = 15
+            udpSocket = sock
+        } catch (e: Exception) {
+            return // TCP will carry the video.
+        }
+        val rx = UdpVideo.Receiver(250)
+        val sink = UdpVideo.Sink { id, kind, pts, sealed -> showFrame(c, rx, id, kind, pts, sealed) }
+        val buf = ByteArray(UdpVideo.MAX_DATAGRAM + 64)
+        val packet = DatagramPacket(buf, buf.size)
+        var active = false
+        var lastRx = System.currentTimeMillis()
+        var lastFeedback = 0L
+        var lastKeyAsk = 0L
+        while (!closed) {
+            var now: Long
+            try {
+                packet.length = buf.size
+                sock.receive(packet)
+                now = System.currentTimeMillis()
+                lastRx = now
+                active = true
+                rx.accept(buf, packet.length, now)
+            } catch (e: SocketTimeoutException) {
+                now = System.currentTimeMillis()
+            } catch (e: PortUnreachableException) {
+                // The broadcaster's UDP side is not reachable (yet).
+                try {
+                    Thread.sleep(50)
+                } catch (x: InterruptedException) {
+                    return
+                }
+                now = System.currentTimeMillis()
+            } catch (e: IOException) {
+                if (closed) return
+                try {
+                    Thread.sleep(50)
+                } catch (x: InterruptedException) {
+                    return
+                }
+                now = System.currentTimeMillis()
+            }
+
+            try {
+                rx.process(now, sink)
+            } catch (e: Exception) {
+                rx.forceNeedKey()
+            }
+
+            val nacks = rx.nacks(now)
+            var i = 0
+            while (i < nacks.size) {
+                val to = minOf(i + 100, nacks.size)
+                sendUdp(sock, UdpVideo.nack(token, nacks, i, to))
+                i = to
+            }
+
+            // Hello until video flows, then a report every second (also keeps us "alive").
+            val askKey = rx.needsKeyFrame() && now - lastKeyAsk >= 500
+            val interval = if (active) 1000L else 200L
+            if (askKey || now - lastFeedback >= interval) {
+                if (askKey) lastKeyAsk = now
+                lastFeedback = now
+                sendUdp(sock, UdpVideo.feedback(token, askKey, rx.takeLost()))
+            }
+
+            if (active && now - lastRx > 8000) {
+                finish("The connection was lost. Move closer and join again.")
+                return
+            }
+        }
+    }
+
+    /** Decrypts one frame from the UDP path and gives it to the decoder. */
+    private fun showFrame(
+        c: SessionCipher,
+        rx: UdpVideo.Receiver,
+        frameId: Int,
+        kind: Int,
+        pts: Long,
+        sealed: ByteArray
+    ) {
+        try {
+            val plain = c.openAt(kind, pts, sealed, frameId.toLong() and 0xFFFFFFFFL)
+            if (kind == UdpVideo.KIND_KEY) {
+                // Key frame unit: width, height, SPS/PPS length, SPS/PPS, frame.
+                val bb = ByteBuffer.wrap(plain)
+                val w = bb.short.toInt() and 0xFFFF
+                val h = bb.short.toInt() and 0xFFFF
+                val cfgLen = bb.int
+                if (cfgLen < 0 || cfgLen > bb.remaining()) throw IOException("Bad key frame")
+                val cfg = ByteArray(cfgLen)
+                bb.get(cfg)
+                val frame = ByteArray(bb.remaining())
+                bb.get(frame)
+                if (w > 0 && h > 0 && (w != width || h != height)) resizeDecoder(w, h)
+                if (cfg.isNotEmpty() && !cfg.contentEquals(lastConfig)) {
+                    if (!queueInput(cfg, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)) {
+                        rx.forceNeedKey()
+                        return
+                    }
+                    lastConfig = cfg
+                }
+                if (!queueInput(frame, pts, MediaCodec.BUFFER_FLAG_KEY_FRAME)) rx.forceNeedKey()
+            } else if (!queueInput(plain, pts, 0)) {
+                rx.forceNeedKey()
+            }
+        } catch (e: Exception) {
+            rx.forceNeedKey()
+        }
+    }
+
+    /** Gives one buffer to the decoder. False if the decoder had no free input in time. */
+    private fun queueInput(data: ByteArray, pts: Long, flags: Int): Boolean {
+        val c = codec ?: return false
+        val index = freeInputs.poll(100, TimeUnit.MILLISECONDS) ?: return false
+        val buffer = c.getInputBuffer(index)
+        if (buffer == null || data.size > buffer.capacity()) {
+            freeInputs.offer(index)
+            return false
+        }
+        buffer.clear()
+        buffer.put(data)
+        c.queueInputBuffer(index, 0, data.size, pts, flags)
+        return true
     }
 
     /**
@@ -226,6 +397,7 @@ class ViewerSession(
                     c.configure(format, surface, null, 0)
                     c.start()
                     freeInputs = inputs
+                    lastConfig = null
                     return c
                 } catch (e: Exception) {
                     failures.append(name ?: "default")
@@ -323,6 +495,11 @@ class ViewerSession(
         try {
             socket?.close()
         } catch (e: IOException) {
+            // Ignore.
+        }
+        try {
+            udpSocket?.close()
+        } catch (e: Exception) {
             // Ignore.
         }
         val c = codec

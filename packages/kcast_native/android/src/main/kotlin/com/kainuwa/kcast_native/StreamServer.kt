@@ -3,11 +3,15 @@ package com.kainuwa.kcast_native
 import java.io.BufferedOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.math.BigInteger
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -28,12 +32,20 @@ import java.util.concurrent.atomic.AtomicLong
  *   server -> "OK\n" after the broadcaster approves (or "ERR denied\n")
  *   then packets: type(1) sealedLength(4) ptsUs(8) sealed(AES-256-GCM)
  *   types: 0 = SPS/PPS config, 1 = key frame, 2 = delta frame,
- *          3 = new size (rotation), 9 = first packet: picture size
+ *          3 = new size (rotation), 9 = first packet: picture size and UDP token
+ *
+ * Video then normally travels over UDP (see UdpVideo) on the same port number,
+ * because TCP stalls on a weak Wi-Fi link. The viewer proves it owns the token
+ * (sent encrypted in packet 9) with its first datagram. If no datagram arrives
+ * within a few seconds, video keeps flowing over TCP as before.
  */
 private const val MAX_QUEUE_PACKETS = 30
 private const val MAX_FRAME_AGE_MS = 600L
 private const val STUCK_WRITE_MS = 10_000L
 private const val SEND_BUFFER_BYTES = 64 * 1024
+private const val UDP_HELLO_WAIT_MS = 3000L
+private const val UDP_SILENCE_MS = 15_000L
+private val UDP_KEEPALIVE = byteArrayOf(0x4B, 0)
 
 class StreamServer(
     private val port: Int,
@@ -100,6 +112,14 @@ class StreamServer(
     /** Number of congestion drops since the last call. */
     fun takeDrops(): Int = drops.getAndSet(0)
 
+    /** Datagrams sent again on request since the last call (a sign of packet loss). */
+    private val retransmits = AtomicInteger(0)
+
+    fun takeRetransmits(): Int = retransmits.getAndSet(0)
+
+    @Volatile
+    private var udpSocket: DatagramSocket? = null
+
     /** Largest number of frames waiting for one viewer right now. */
     fun maxQueueDepth(): Int = clients.maxOfOrNull { it.depth() } ?: 0
 
@@ -145,8 +165,70 @@ class StreamServer(
         serverSocket = ss
         boundPort = ss.localPort
         val listening = ss
+        try {
+            val us = DatagramSocket(null)
+            us.reuseAddress = true
+            us.bind(InetSocketAddress(boundPort))
+            try {
+                us.sendBufferSize = 512 * 1024
+            } catch (e: Exception) {
+                // Keep the default.
+            }
+            udpSocket = us
+            Thread({ udpLoop(us) }, "kcast-udp").start()
+        } catch (e: Exception) {
+            udpSocket = null // Viewers will use TCP only.
+        }
         Thread({ acceptLoop(listening) }, "kcast-accept").start()
         Thread({ watchdogLoop() }, "kcast-watchdog").start()
+    }
+
+    /** Answers the viewers' small datagrams: hello/feedback and requests to resend pieces. */
+    private fun udpLoop(us: DatagramSocket) {
+        val buf = ByteArray(1500)
+        val packet = DatagramPacket(buf, buf.size)
+        while (!closed) {
+            try {
+                packet.length = buf.size
+                us.receive(packet)
+                val from = InetSocketAddress(packet.address, packet.port)
+                handleDatagram(packet.data, packet.length, from)
+            } catch (e: IOException) {
+                if (closed || us.isClosed) break
+            } catch (e: Exception) {
+                // Ignore a malformed datagram.
+            }
+        }
+    }
+
+    private fun handleDatagram(d: ByteArray, len: Int, from: InetSocketAddress) {
+        if (len < 1 + UdpVideo.TOKEN_BYTES + 1) return
+        val kind = d[0].toInt() and 0xFF
+        if (kind != UdpVideo.FEEDBACK && kind != UdpVideo.NACK) return
+        val token = d.copyOfRange(1, 1 + UdpVideo.TOKEN_BYTES)
+        val client = clients.firstOrNull { it.matches(token) } ?: return
+        client.heardFrom(from)
+        val bb = ByteBuffer.wrap(d, 1 + UdpVideo.TOKEN_BYTES, len - 1 - UdpVideo.TOKEN_BYTES)
+        if (kind == UdpVideo.FEEDBACK) {
+            if (bb.remaining() < 3) return
+            val flags = bb.get().toInt()
+            val lostFrames = bb.short.toInt() and 0xFFFF
+            if (lostFrames > 0) drops.addAndGet(lostFrames)
+            if ((flags and 1) != 0) client.requestKeyFrame()
+        } else {
+            val n = bb.get().toInt() and 0xFF
+            if (bb.remaining() < n * 6) return
+            var budget = 200
+            for (i in 0 until n) {
+                val frameId = bb.int
+                val frag = bb.short.toInt() and 0xFFFF
+                for (dg in client.resend(frameId, frag)) {
+                    if (budget-- <= 0) return
+                    client.sendDatagram(dg)
+                    retransmits.incrementAndGet()
+                }
+            }
+        }
     }
 
     /** Disconnects a viewer whose socket has been stuck writing for too long (dead Wi-Fi link). */
@@ -372,6 +454,12 @@ class StreamServer(
             // Ignore.
         }
         serverSocket = null
+        try {
+            udpSocket?.close()
+        } catch (e: Exception) {
+            // Ignore.
+        }
+        udpSocket = null
         // Release anyone still waiting for approval.
         for (p in pending.values) p.latch.countDown()
         for (c in clients) c.close()
@@ -397,6 +485,47 @@ class StreamServer(
         var writeStartedMs = 0L
 
         fun depth(): Int = queue.size
+
+        /** Secret the viewer repeats in its datagrams. It travels encrypted inside packet 9. */
+        val token: ByteArray = ByteArray(UdpVideo.TOKEN_BYTES).also { SecureRandom().nextBytes(it) }
+
+        @Volatile
+        var udpAddr: InetSocketAddress? = null
+
+        @Volatile
+        private var lastHeardMs = System.currentTimeMillis()
+
+        @Volatile
+        private var useUdp = false
+        private var lastKeyRequestMs = 0L
+        private val sender = UdpVideo.Sender(cipher, 1024)
+
+        fun matches(other: ByteArray): Boolean = MessageDigest.isEqual(token, other)
+
+        fun heardFrom(from: InetSocketAddress) {
+            udpAddr = from
+            lastHeardMs = System.currentTimeMillis()
+        }
+
+        /** The viewer lost part of the picture and needs a fresh key frame. */
+        fun requestKeyFrame() {
+            val now = System.currentTimeMillis()
+            if (now - lastKeyRequestMs < 400) return
+            lastKeyRequestMs = now
+            needsKey = true
+            onNeedKeyFrame()
+        }
+
+        fun resend(frameId: Int, frag: Int): List<ByteArray> = sender.lookup(frameId, frag)
+
+        fun sendDatagram(dg: ByteArray) {
+            val addr = udpAddr ?: return
+            try {
+                udpSocket?.send(DatagramPacket(dg, dg.size, addr))
+            } catch (e: IOException) {
+                // Network briefly unavailable: the viewer will ask again.
+            }
+        }
 
         @Volatile
         private var needsKey = true
@@ -441,10 +570,33 @@ class StreamServer(
 
         private fun writeLoop() {
             try {
-                // The first encrypted packet tells the viewer the picture size.
-                send(Packet(9, 0L, "$width $height".toByteArray()))
+                val udpOn = udpSocket != null
+                // The first encrypted packet tells the viewer the picture size
+                // (and the secret it needs to reach us over UDP).
+                val hello = if (udpOn) "$width $height ${Srp.hex(token)}" else "$width $height"
+                send(Packet(9, 0L, hello.toByteArray()))
+                if (udpOn) {
+                    // Wait for the viewer's first datagram; it also shows where to send.
+                    val deadline = System.currentTimeMillis() + UDP_HELLO_WAIT_MS
+                    while (!dead && udpAddr == null && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(20)
+                    }
+                    useUdp = udpAddr != null
+                    lastHeardMs = System.currentTimeMillis()
+                    // Start clean: everything queued while waiting is old now.
+                    needsKey = true
+                    queue.clear()
+                    config?.let { queue.offer(Packet(0, 0L, it)) }
+                    onNeedKeyFrame()
+                    if (useUdp) watchTcpClose()
+                }
                 while (!dead) {
-                    val p = queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                    if (useUdp && System.currentTimeMillis() - lastHeardMs > UDP_SILENCE_MS) break
+                    val p = queue.poll(500, TimeUnit.MILLISECONDS)
+                    if (p == null) {
+                        if (useUdp) sendDatagram(UDP_KEEPALIVE)
+                        continue
+                    }
                     if ((p.type == 1 || p.type == 2) &&
                         System.currentTimeMillis() - p.bornMs > MAX_FRAME_AGE_MS
                     ) {
@@ -457,13 +609,59 @@ class StreamServer(
                         onNeedKeyFrame()
                         continue
                     }
-                    send(p)
+                    if (useUdp) {
+                        // Config and size changes ride inside key frames in UDP mode.
+                        if (p.type == 1 || p.type == 2) sendFrameUdp(p)
+                    } else {
+                        send(p)
+                    }
                 }
             } catch (e: Exception) {
                 // Viewer disconnected.
             }
             close()
             removeClient(this)
+        }
+
+        /** In UDP mode nothing is written to TCP, so watch it to notice a viewer that left. */
+        private fun watchTcpClose() {
+            Thread({
+                try {
+                    val ins = socket.getInputStream()
+                    while (ins.read() >= 0) {
+                        // Viewers send nothing here; just wait for the end.
+                    }
+                } catch (e: Exception) {
+                    // Closed.
+                }
+                close()
+            }, "kcast-tcp-watch").start()
+        }
+
+        /** Key frame unit: picture size, SPS/PPS and the frame, so the viewer can start from it alone. */
+        private fun sendFrameUdp(p: Packet) {
+            val plain: ByteArray = if (p.type == 1) {
+                val cfg = config ?: ByteArray(0)
+                val bb = ByteBuffer.allocate(8 + cfg.size + p.data.size)
+                bb.putShort(width.toShort())
+                bb.putShort(height.toShort())
+                bb.putInt(cfg.size)
+                bb.put(cfg)
+                bb.put(p.data)
+                bb.array()
+            } else {
+                p.data
+            }
+            val kind = if (p.type == 1) UdpVideo.KIND_KEY else UdpVideo.KIND_DELTA
+            var bytes = 0L
+            var n = 0
+            for (dg in sender.pack(kind, p.pts, plain)) {
+                sendDatagram(dg)
+                bytes += dg.size
+                // Do not push a whole key frame into the Wi-Fi driver at once.
+                if (++n % 3 == 0) Thread.sleep(1)
+            }
+            sentBytes.addAndGet(bytes)
         }
 
         /** Encrypts and writes one packet. Runs only on this client's writer thread. */

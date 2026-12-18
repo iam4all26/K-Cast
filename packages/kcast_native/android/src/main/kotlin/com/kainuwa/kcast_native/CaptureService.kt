@@ -402,12 +402,13 @@ class CaptureService : Service() {
         val srv = server ?: return
         val drops = srv.takeDrops()
         val depth = srv.maxQueueDepth()
+        val retx = srv.takeRetransmits()
         val floor = maxOf(250_000, curBitrate / 8)
         var next = adaptiveBitrate
         if (drops > 0) {
             next = (adaptiveBitrate * 0.6).toInt()
             cleanTicks = 0
-        } else if (depth >= 10) {
+        } else if (depth >= 10 || retx >= 15) {
             next = (adaptiveBitrate * 0.85).toInt()
             cleanTicks = 0
         } else {
