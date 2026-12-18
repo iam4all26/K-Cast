@@ -7,6 +7,9 @@ import 'package:kcast_native/kcast_native.dart';
 import '../theme/app_theme.dart';
 
 /// Full-screen viewer: connects to a broadcaster and shows its screen.
+///
+/// Double-tap the video to hide or show the controls. While controls are
+/// hidden the cast fills the whole phone (system bars hidden too).
 class ViewingScreen extends StatefulWidget {
   const ViewingScreen({
     super.key,
@@ -23,6 +26,8 @@ class ViewingScreen extends StatefulWidget {
   State<ViewingScreen> createState() => _ViewingScreenState();
 }
 
+enum _Orient { auto, landscape, portrait }
+
 class _ViewingScreenState extends State<ViewingScreen> {
   StreamSubscription<CaptureEvent>? _sub;
   int? _textureId;
@@ -30,6 +35,10 @@ class _ViewingScreenState extends State<ViewingScreen> {
   int _h = 0;
   String _message = 'Connecting...';
   bool _failed = false;
+
+  bool _immersive = false; // controls and system bars hidden
+  bool _fill = false; // true = cover the whole screen (crops edges)
+  _Orient _orient = _Orient.auto;
 
   @override
   void initState() {
@@ -42,6 +51,10 @@ class _ViewingScreenState extends State<ViewingScreen> {
   void dispose() {
     _sub?.cancel();
     KcastNative.disconnectViewer();
+    KcastNative.keepScreenOn(false);
+    // Give the rest of the app its normal screen back.
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setPreferredOrientations(<DeviceOrientation>[]);
     super.dispose();
   }
 
@@ -71,8 +84,9 @@ class _ViewingScreenState extends State<ViewingScreen> {
       });
       return;
     }
+    KcastNative.keepScreenOn(true);
     setState(() {
-      _textureId = r.textureId;
+      _textureId = r!.textureId;
       _w = r.width;
       _h = r.height;
     });
@@ -88,108 +102,205 @@ class _ViewingScreenState extends State<ViewingScreen> {
     }
   }
 
+  void _setImmersive(bool on) {
+    setState(() => _immersive = on);
+    SystemChrome.setEnabledSystemUIMode(
+      on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+    );
+    if (on) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            duration: Duration(seconds: 2),
+            content: Text('Double-tap to show the controls.'),
+          ),
+        );
+    }
+  }
+
+  void _rotate() {
+    // First tap goes landscape; after that it flips between landscape and portrait.
+    final next =
+        _orient == _Orient.landscape ? _Orient.portrait : _Orient.landscape;
+    SystemChrome.setPreferredOrientations(
+      next == _Orient.landscape
+          ? <DeviceOrientation>[
+              DeviceOrientation.landscapeLeft,
+              DeviceOrientation.landscapeRight,
+            ]
+          : <DeviceOrientation>[DeviceOrientation.portraitUp],
+    );
+    setState(() => _orient = next);
+  }
+
+  Widget _video() {
+    final id = _textureId!;
+    if (_fill) {
+      return ClipRect(
+        child: SizedBox.expand(
+          child: FittedBox(
+            fit: BoxFit.cover,
+            clipBehavior: Clip.hardEdge,
+            child: SizedBox(
+              width: _w.toDouble(),
+              height: _h.toDouble(),
+              child: Texture(textureId: id),
+            ),
+          ),
+        ),
+      );
+    }
+    return Center(
+      child: AspectRatio(
+        aspectRatio: _w / _h,
+        child: Texture(textureId: id),
+      ),
+    );
+  }
+
+  Widget _status() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!_failed)
+              const CircularProgressIndicator(color: Colors.white)
+            else
+              const Icon(Icons.error_outline, color: Colors.white70, size: 48),
+            const SizedBox(height: 16),
+            Text(
+              _message,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white, fontSize: 16),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _topBar(bool connected) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 4, 8, 4),
+      child: Row(
+        children: [
+          IconButton(
+            icon: const Icon(Icons.keyboard_arrow_down,
+                color: Colors.white, size: 30),
+            onPressed: () => Navigator.of(context).maybePop(),
+          ),
+          Icon(
+            Icons.circle,
+            color: connected ? AppColors.green : Colors.orange,
+            size: 10,
+          ),
+          const SizedBox(width: 8),
+          Text(
+            connected ? 'K-Cast Live' : 'K-Cast',
+            style: const TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const Spacer(),
+          if (connected) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: Colors.white24,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                '${_w}x$_h',
+                style: const TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            ),
+            IconButton(
+              tooltip: _fill ? 'Fit to screen' : 'Fill screen',
+              icon: Icon(
+                _fill ? Icons.fit_screen : Icons.crop_free,
+                color: Colors.white,
+              ),
+              onPressed: () => setState(() => _fill = !_fill),
+            ),
+            IconButton(
+              tooltip: 'Rotate',
+              icon: const Icon(Icons.screen_rotation, color: Colors.white),
+              onPressed: _rotate,
+            ),
+            IconButton(
+              tooltip: 'Full screen',
+              icon: const Icon(Icons.fullscreen, color: Colors.white),
+              onPressed: () => _setImmersive(true),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _disconnectButton() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+      child: SizedBox(
+        width: double.infinity,
+        height: 54,
+        child: FilledButton.icon(
+          style: FilledButton.styleFrom(
+            backgroundColor: AppColors.red,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+            ),
+          ),
+          onPressed: () => Navigator.of(context).maybePop(),
+          icon: const Icon(Icons.call_end),
+          label: const Text(
+            'Disconnect',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final connected = _textureId != null && _w > 0 && _h > 0;
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle.light,
-      child: Scaffold(
-        backgroundColor: Colors.black,
-        body: SafeArea(
-          child: Column(
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(4, 4, 12, 4),
-                child: Row(
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.keyboard_arrow_down,
-                          color: Colors.white, size: 30),
-                      onPressed: () => Navigator.of(context).maybePop(),
-                    ),
-                    Icon(
-                      Icons.circle,
-                      color: connected ? AppColors.green : Colors.orange,
-                      size: 10,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      connected ? 'K-Cast Live' : 'K-Cast',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const Spacer(),
-                    if (connected)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: Colors.white24,
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Text(
-                          '${_w}x$_h',
-                          style: const TextStyle(color: Colors.white),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              Expanded(
-                child: Center(
-                  child: connected
-                      ? AspectRatio(
-                          aspectRatio: _w / _h,
-                          child: Texture(textureId: _textureId!),
-                        )
-                      : Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (!_failed)
-                                const CircularProgressIndicator(
-                                    color: Colors.white)
-                              else
-                                const Icon(Icons.error_outline,
-                                    color: Colors.white70, size: 48),
-                              const SizedBox(height: 16),
-                              Text(
-                                _message,
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                    color: Colors.white, fontSize: 16),
-                              ),
-                            ],
-                          ),
-                        ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                child: SizedBox(
-                  width: double.infinity,
-                  height: 54,
-                  child: FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: AppColors.red,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                    ),
-                    onPressed: () => Navigator.of(context).maybePop(),
-                    icon: const Icon(Icons.call_end),
-                    label: const Text(
-                      'Disconnect',
-                      style:
-                          TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                ),
-              ),
-            ],
+    final hideControls = _immersive && connected;
+
+    final Widget body;
+    if (hideControls) {
+      // Only the cast, over the entire phone.
+      body = SizedBox.expand(child: _video());
+    } else {
+      body = SafeArea(
+        child: Column(
+          children: [
+            _topBar(connected),
+            Expanded(child: connected ? _video() : _status()),
+            _disconnectButton(),
+          ],
+        ),
+      );
+    }
+
+    return PopScope(
+      // Back first leaves full screen, then disconnects.
+      canPop: !hideControls,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && hideControls) _setImmersive(false);
+      },
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle.light,
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onDoubleTap: connected ? () => _setImmersive(!_immersive) : null,
+            child: body,
           ),
         ),
       ),

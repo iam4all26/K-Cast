@@ -164,6 +164,9 @@ class KcastNative {
     }
   }
 
+  /// Keeps the screen from dimming or locking while watching a broadcast.
+  static Future<void> keepScreenOn(bool on) => _simple('keepScreenOn', {'on': on});
+
   static Future<String> deviceName() async {
     try {
       return await _methods.invokeMethod<String>('deviceName') ??

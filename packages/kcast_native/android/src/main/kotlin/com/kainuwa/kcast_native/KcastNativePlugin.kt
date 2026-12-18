@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import android.view.WindowManager
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -140,6 +141,17 @@ class KcastNativePlugin :
                 )
             )
             "localAddresses" -> result.success(localAddresses())
+            "keepScreenOn" -> {
+                val window = activityBinding?.activity?.window
+                if (window != null) {
+                    if (call.argument<Boolean>("on") == true) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+                result.success(true)
+            }
             "deviceName" -> result.success("${Build.MANUFACTURER} ${Build.MODEL}".trim())
             "startDiscovery" -> {
                 startDiscovery()
