@@ -71,20 +71,20 @@ class _CastingPermissionScreenState extends State<CastingPermissionScreen> {
                 color: Colors.white, size: 52),
           ),
           const SizedBox(height: 18),
-          const Text(
+          Text(
             'Allow Screen Capture',
             style: TextStyle(
-              color: AppColors.ink,
+              color: context.kc.ink,
               fontSize: 22,
               fontWeight: FontWeight.w800,
             ),
           ),
           const SizedBox(height: 8),
-          const Text(
+          Text(
             'K-Cast needs permission to capture your screen so you can '
             'broadcast it to other devices.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: AppColors.muted),
+            style: TextStyle(color: context.kc.muted),
           ),
           const SizedBox(height: 18),
           const SheetCard(
@@ -134,7 +134,7 @@ class _InfoRow extends StatelessWidget {
         Expanded(
           child: Text(
             text,
-            style: const TextStyle(color: AppColors.ink, fontSize: 14),
+            style: TextStyle(color: context.kc.ink, fontSize: 14),
           ),
         ),
       ],

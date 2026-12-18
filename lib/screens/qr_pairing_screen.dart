@@ -56,20 +56,20 @@ class _QrPairingScreenState extends State<QrPairingScreen> {
       title: 'Share Broadcast',
       child: Column(
         children: [
-          const Text(
+          Text(
             'Scan to Join',
             style: TextStyle(
-              color: AppColors.ink,
+              color: context.kc.ink,
               fontSize: 22,
               fontWeight: FontWeight.w800,
             ),
           ),
           const SizedBox(height: 6),
-          const Text(
+          Text(
             'Open K-Cast on the other phone, choose Receive Screen, then '
             'Scan QR. Both phones must be on this hotspot or the same Wi-Fi.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: AppColors.muted),
+            style: TextStyle(color: context.kc.muted),
           ),
           const SizedBox(height: 20),
           if (hasAddress)
@@ -78,7 +78,7 @@ class _QrPairingScreenState extends State<QrPairingScreen> {
               decoration: BoxDecoration(
                 color: Colors.white,
                 borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: AppColors.border, width: 1.5),
+                border: Border.all(color: context.kc.border, width: 1.5),
               ),
               child: QrImageView(
                 data: data,
@@ -113,13 +113,13 @@ class _QrPairingScreenState extends State<QrPairingScreen> {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: const TextStyle(color: AppColors.muted)),
+        Text(label, style: TextStyle(color: context.kc.muted)),
         const Spacer(),
         Text(
           value,
           textAlign: TextAlign.right,
-          style: const TextStyle(
-            color: AppColors.ink,
+          style: TextStyle(
+            color: context.kc.ink,
             fontWeight: FontWeight.w700,
           ),
         ),

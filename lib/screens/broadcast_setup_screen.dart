@@ -66,10 +66,10 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
+          Text(
             'Broadcast Settings',
             style: TextStyle(
-              color: AppColors.ink,
+              color: context.kc.ink,
               fontSize: 20,
               fontWeight: FontWeight.w800,
             ),
@@ -77,7 +77,7 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
           const SizedBox(height: 4),
           Text(
             'Connection: ${widget.mode.label}',
-            style: const TextStyle(color: AppColors.muted),
+            style: TextStyle(color: context.kc.muted),
           ),
           const SizedBox(height: 16),
           _SettingRow(
@@ -126,11 +126,11 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
                   children: [
                     const Icon(Icons.lock_outline, color: AppColors.purpleDark),
                     const SizedBox(width: 12),
-                    const Expanded(
+                    Expanded(
                       child: Text(
                         'Session PIN',
                         style: TextStyle(
-                          color: AppColors.ink,
+                          color: context.kc.ink,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
@@ -142,13 +142,13 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
                   ],
                 ),
                 if (_usePin)
-                  const Padding(
+                  Padding(
                     padding: EdgeInsets.only(top: 6),
                     child: Text(
                       'A new 6-digit PIN is made for every broadcast and '
                       'changes every 10 minutes. It is shown on the next '
                       'screens and inside the QR code.',
-                      style: TextStyle(color: AppColors.muted, fontSize: 13),
+                      style: TextStyle(color: context.kc.muted, fontSize: 13),
                     ),
                   ),
               ],
@@ -161,20 +161,20 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
                 const Icon(Icons.how_to_reg_outlined,
                     color: AppColors.purpleDark),
                 const SizedBox(width: 12),
-                const Expanded(
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         'Approve each viewer',
                         style: TextStyle(
-                          color: AppColors.ink,
+                          color: context.kc.ink,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                       Text(
                         'Ask before a device can watch',
-                        style: TextStyle(color: AppColors.muted, fontSize: 13),
+                        style: TextStyle(color: context.kc.muted, fontSize: 13),
                       ),
                     ],
                   ),
@@ -240,20 +240,20 @@ class _SettingRow extends StatelessWidget {
                 children: [
                   Text(
                     label,
-                    style: const TextStyle(
-                      color: AppColors.ink,
+                    style: TextStyle(
+                      color: context.kc.ink,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
                   Text(
                     value,
                     style:
-                        const TextStyle(color: AppColors.muted, fontSize: 13),
+                        TextStyle(color: context.kc.muted, fontSize: 13),
                   ),
                 ],
               ),
             ),
-            const Icon(Icons.chevron_right, color: AppColors.muted),
+            Icon(Icons.chevron_right, color: context.kc.muted),
           ],
         ),
       ),

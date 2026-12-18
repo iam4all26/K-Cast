@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../theme/app_theme.dart';
+import '../widgets/appearance_sheet.dart';
 import 'cast_screen.dart';
 import 'receive_screen.dart';
 
@@ -46,13 +47,8 @@ class HomeScreen extends StatelessWidget {
                       IconButton(
                         icon: const Icon(Icons.settings_outlined,
                             color: Colors.white),
-                        onPressed: () {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('Settings will arrive later.'),
-                            ),
-                          );
-                        },
+                        tooltip: 'Appearance',
+                        onPressed: () => showAppearanceSheet(context),
                       ),
                     ],
                   ),
@@ -143,8 +139,8 @@ class _HomeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final titleColor = filled ? Colors.white : AppColors.ink;
-    final subColor = filled ? Colors.white70 : AppColors.muted;
+    final titleColor = filled ? Colors.white : context.kc.ink;
+    final subColor = filled ? Colors.white70 : context.kc.muted;
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -154,7 +150,7 @@ class _HomeCard extends StatelessWidget {
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(20),
-            color: filled ? null : Colors.white,
+            color: filled ? null : context.kc.card,
             gradient: filled
                 ? const LinearGradient(
                     colors: [Color(0xFF6D28D9), Color(0xFF8B5CF6)],

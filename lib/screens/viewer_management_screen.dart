@@ -71,12 +71,12 @@ class _ViewerManagementScreenState extends State<ViewerManagementScreen> {
           ),
           const SizedBox(height: 12),
           if (_viewers.isEmpty)
-            const Padding(
+            Padding(
               padding: EdgeInsets.symmetric(vertical: 24),
               child: Center(
                 child: Text(
                   'No viewers connected yet.',
-                  style: TextStyle(color: AppColors.muted),
+                  style: TextStyle(color: context.kc.muted),
                 ),
               ),
             ),
@@ -86,8 +86,8 @@ class _ViewerManagementScreenState extends State<ViewerManagementScreen> {
               child: SheetCard(
                 child: Row(
                   children: [
-                    const CircleAvatar(
-                      backgroundColor: AppColors.border,
+                    CircleAvatar(
+                      backgroundColor: context.kc.border,
                       child: Icon(Icons.person, color: AppColors.purpleDark),
                     ),
                     const SizedBox(width: 12),
@@ -97,8 +97,8 @@ class _ViewerManagementScreenState extends State<ViewerManagementScreen> {
                         children: [
                           Text(
                             v.name,
-                            style: const TextStyle(
-                              color: AppColors.ink,
+                            style: TextStyle(
+                              color: context.kc.ink,
                               fontWeight: FontWeight.w700,
                             ),
                           ),

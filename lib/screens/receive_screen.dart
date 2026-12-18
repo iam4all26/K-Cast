@@ -231,19 +231,19 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
     final scanner = _scanner;
     return Column(
       children: [
-        const Text(
+        Text(
           'Scan the QR code',
           style: TextStyle(
-            color: AppColors.ink,
+            color: context.kc.ink,
             fontSize: 20,
             fontWeight: FontWeight.w800,
           ),
         ),
         const SizedBox(height: 4),
-        const Text(
+        Text(
           'Point the camera at the QR code on the broadcaster\'s phone.',
           textAlign: TextAlign.center,
-          style: TextStyle(color: AppColors.muted),
+          style: TextStyle(color: context.kc.muted),
         ),
         const SizedBox(height: 16),
         ClipRRect(
@@ -265,22 +265,22 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
+        Text(
           'Nearby broadcasts',
           style: TextStyle(
-            color: AppColors.ink,
+            color: context.kc.ink,
             fontSize: 20,
             fontWeight: FontWeight.w800,
           ),
         ),
         const SizedBox(height: 4),
-        const Text(
+        Text(
           'Connect to the broadcaster\'s hotspot or the same Wi-Fi first.',
-          style: TextStyle(color: AppColors.muted),
+          style: TextStyle(color: context.kc.muted),
         ),
         const SizedBox(height: 16),
         if (items.isEmpty)
-          const SheetCard(
+          SheetCard(
             child: Row(
               children: [
                 SizedBox(
@@ -292,7 +292,7 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                 Expanded(
                   child: Text(
                     'Searching... If nothing appears, use Scan QR or Manual.',
-                    style: TextStyle(color: AppColors.muted),
+                    style: TextStyle(color: context.kc.muted),
                   ),
                 ),
               ],
@@ -315,22 +315,22 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                         children: [
                           Text(
                             e.name ?? 'K-Cast',
-                            style: const TextStyle(
-                              color: AppColors.ink,
+                            style: TextStyle(
+                              color: context.kc.ink,
                               fontWeight: FontWeight.w700,
                             ),
                           ),
                           Text(
                             '${e.host}:${e.port}',
-                            style: const TextStyle(
-                                color: AppColors.muted, fontSize: 13),
+                            style: TextStyle(
+                                color: context.kc.muted, fontSize: 13),
                           ),
                         ],
                       ),
                     ),
                     if (e.pinRequired)
-                      const Icon(Icons.lock_outline, color: AppColors.muted),
-                    const Icon(Icons.chevron_right, color: AppColors.muted),
+                      Icon(Icons.lock_outline, color: context.kc.muted),
+                    Icon(Icons.chevron_right, color: context.kc.muted),
                   ],
                 ),
               ),
@@ -343,35 +343,35 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
   Widget _buildManual() {
     return Column(
       children: [
-        const Text(
+        Text(
           'Connect manually',
           style: TextStyle(
-            color: AppColors.ink,
+            color: context.kc.ink,
             fontSize: 20,
             fontWeight: FontWeight.w800,
           ),
         ),
         const SizedBox(height: 4),
-        const Text(
+        Text(
           'Type the address and PIN shown on the broadcaster\'s Live Broadcast '
           'screen.',
           textAlign: TextAlign.center,
-          style: TextStyle(color: AppColors.muted),
+          style: TextStyle(color: context.kc.muted),
         ),
         const SizedBox(height: 16),
         TextField(
           controller: _host,
           keyboardType: TextInputType.url,
           onChanged: (_) => setState(() {}),
-          style: const TextStyle(color: AppColors.ink, fontSize: 18),
+          style: TextStyle(color: context.kc.ink, fontSize: 18),
           decoration: InputDecoration(
             labelText: 'Broadcaster address',
             hintText: '192.168.43.1',
             filled: true,
-            fillColor: Colors.white,
+            fillColor: context.kc.card,
             border: OutlineInputBorder(
               borderRadius: BorderRadius.circular(16),
-              borderSide: const BorderSide(color: AppColors.border),
+              borderSide: BorderSide(color: context.kc.border),
             ),
           ),
         ),
@@ -385,8 +385,8 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
             LengthLimitingTextInputFormatter(6),
           ],
           onChanged: (_) => setState(() {}),
-          style: const TextStyle(
-            color: AppColors.ink,
+          style: TextStyle(
+            color: context.kc.ink,
             fontSize: 26,
             fontWeight: FontWeight.w800,
             letterSpacing: 8,
@@ -395,10 +395,10 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
             hintText: '------',
             helperText: 'Leave empty if the broadcast has no PIN',
             filled: true,
-            fillColor: Colors.white,
+            fillColor: context.kc.card,
             border: OutlineInputBorder(
               borderRadius: BorderRadius.circular(16),
-              borderSide: const BorderSide(color: AppColors.border),
+              borderSide: BorderSide(color: context.kc.border),
             ),
           ),
         ),
@@ -434,8 +434,8 @@ class _TabButton extends StatelessWidget {
         height: 46,
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(14),
-          color: selected ? AppColors.purpleDark : Colors.white,
-          border: Border.all(color: AppColors.border, width: 1.5),
+          color: selected ? AppColors.purpleDark : context.kc.card,
+          border: Border.all(color: context.kc.border, width: 1.5),
         ),
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -449,7 +449,7 @@ class _TabButton extends StatelessWidget {
               style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
-                color: selected ? Colors.white : AppColors.ink,
+                color: selected ? Colors.white : context.kc.ink,
               ),
             ),
           ],

@@ -32,6 +32,45 @@ class AppColors {
   );
 }
 
+/// Colors that change between light and dark mode.
+class KPalette {
+  const KPalette({
+    required this.ink,
+    required this.muted,
+    required this.sheet,
+    required this.border,
+    required this.card,
+  });
+
+  final Color ink; // main text
+  final Color muted; // secondary text and icons
+  final Color sheet; // page background
+  final Color border;
+  final Color card; // cards and input fields
+
+  static const KPalette light = KPalette(
+    ink: AppColors.ink,
+    muted: AppColors.muted,
+    sheet: AppColors.sheet,
+    border: AppColors.border,
+    card: Colors.white,
+  );
+
+  static const KPalette dark = KPalette(
+    ink: Color(0xFFEDE9FE),
+    muted: Color(0xFFA9AACB),
+    sheet: Color(0xFF14122B),
+    border: Color(0xFF3A3568),
+    card: Color(0xFF211D40),
+  );
+}
+
+extension KPaletteContext on BuildContext {
+  /// Colors for the current light or dark theme.
+  KPalette get kc =>
+      Theme.of(this).brightness == Brightness.dark ? KPalette.dark : KPalette.light;
+}
+
 class AppTheme {
   static ThemeData light() {
     final scheme = ColorScheme.fromSeed(
@@ -42,6 +81,18 @@ class AppTheme {
       useMaterial3: true,
       colorScheme: scheme,
       scaffoldBackgroundColor: AppColors.sheet,
+    );
+  }
+
+  static ThemeData dark() {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: AppColors.purple,
+      brightness: Brightness.dark,
+    );
+    return ThemeData(
+      useMaterial3: true,
+      colorScheme: scheme,
+      scaffoldBackgroundColor: KPalette.dark.sheet,
     );
   }
 }

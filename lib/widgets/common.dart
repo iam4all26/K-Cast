@@ -56,8 +56,8 @@ class GradientPage extends StatelessWidget {
                 Expanded(
                   child: Container(
                     width: double.infinity,
-                    decoration: const BoxDecoration(
-                      color: AppColors.sheet,
+                    decoration: BoxDecoration(
+                      color: context.kc.sheet,
                       borderRadius:
                           BorderRadius.vertical(top: Radius.circular(28)),
                     ),
@@ -97,9 +97,9 @@ class SheetCard extends StatelessWidget {
       width: double.infinity,
       padding: padding,
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: context.kc.card,
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: borderColor ?? AppColors.border, width: 1.5),
+        border: Border.all(color: borderColor ?? context.kc.border, width: 1.5),
       ),
       child: child,
     );
@@ -170,12 +170,12 @@ class PreviewNote extends StatelessWidget {
     return SheetCard(
       child: Row(
         children: [
-          const Icon(Icons.info_outline, color: AppColors.muted, size: 20),
+          Icon(Icons.info_outline, color: context.kc.muted, size: 20),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
               text,
-              style: const TextStyle(color: AppColors.muted, fontSize: 13),
+              style: TextStyle(color: context.kc.muted, fontSize: 13),
             ),
           ),
         ],

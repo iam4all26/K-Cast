@@ -213,7 +213,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                 decoration: BoxDecoration(
-                  color: _paused ? AppColors.muted : AppColors.green,
+                  color: _paused ? context.kc.muted : AppColors.green,
                   borderRadius: BorderRadius.circular(20),
                 ),
                 child: Row(
@@ -235,8 +235,8 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
               const Spacer(),
               Text(
                 _clock,
-                style: const TextStyle(
-                  color: AppColors.ink,
+                style: TextStyle(
+                  color: context.kc.ink,
                   fontSize: 16,
                   fontWeight: FontWeight.w700,
                 ),
@@ -282,7 +282,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
           Text(
             '${cfg.mode.label}  •  ${cfg.quality}  •  ${cfg.fps} FPS'
             '${_pin.isNotEmpty ? '  •  PIN $_pin' : ''}',
-            style: const TextStyle(color: AppColors.muted, fontSize: 13),
+            style: TextStyle(color: context.kc.muted, fontSize: 13),
           ),
           const SizedBox(height: 12),
           SheetCard(
@@ -325,10 +325,10 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
+                      Text(
                         'Viewers connect to',
                         style: TextStyle(
-                          color: AppColors.ink,
+                          color: context.kc.ink,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
@@ -339,8 +339,8 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                                 .map((a) =>
                                     '$a:${_port == 0 ? KcastNative.defaultPort : _port}')
                                 .join('\n'),
-                        style: const TextStyle(
-                          color: AppColors.muted,
+                        style: TextStyle(
+                          color: context.kc.muted,
                           fontSize: 14,
                         ),
                       ),
@@ -357,7 +357,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
               _RoundAction(
                 icon: _paused ? Icons.play_arrow : Icons.pause,
                 label: _paused ? 'Resume' : 'Pause',
-                background: Colors.white,
+                background: context.kc.card,
                 iconColor: AppColors.purpleDark,
                 onTap: () {
                   setState(() => _paused = !_paused);
@@ -374,7 +374,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
               _RoundAction(
                 icon: Icons.settings_outlined,
                 label: 'Settings',
-                background: Colors.white,
+                background: context.kc.card,
                 iconColor: AppColors.purpleDark,
                 onTap: () {
                   ScaffoldMessenger.of(context).showSnackBar(
@@ -413,14 +413,14 @@ class _Stat extends StatelessWidget {
         const SizedBox(height: 4),
         Text(
           value,
-          style: const TextStyle(
-            color: AppColors.ink,
+          style: TextStyle(
+            color: context.kc.ink,
             fontSize: 16,
             fontWeight: FontWeight.w800,
           ),
         ),
         Text(label,
-            style: const TextStyle(color: AppColors.muted, fontSize: 12)),
+            style: TextStyle(color: context.kc.muted, fontSize: 12)),
       ],
     );
   }
@@ -447,8 +447,8 @@ class _RoundAction extends StatelessWidget {
       children: [
         Material(
           color: background,
-          shape: const CircleBorder(
-            side: BorderSide(color: AppColors.border, width: 1.5),
+          shape: CircleBorder(
+            side: BorderSide(color: context.kc.border, width: 1.5),
           ),
           child: InkWell(
             customBorder: const CircleBorder(),
@@ -462,7 +462,7 @@ class _RoundAction extends StatelessWidget {
         ),
         const SizedBox(height: 6),
         Text(label,
-            style: const TextStyle(color: AppColors.ink, fontSize: 13)),
+            style: TextStyle(color: context.kc.ink, fontSize: 13)),
       ],
     );
   }

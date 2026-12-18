@@ -23,18 +23,18 @@ class _CastScreenState extends State<CastScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
+          Text(
             'Choose Connection Method',
             style: TextStyle(
-              color: AppColors.ink,
+              color: context.kc.ink,
               fontSize: 20,
               fontWeight: FontWeight.w800,
             ),
           ),
           const SizedBox(height: 4),
-          const Text(
+          Text(
             'Select how viewers will connect to you',
-            style: TextStyle(color: AppColors.muted),
+            style: TextStyle(color: context.kc.muted),
           ),
           const SizedBox(height: 18),
           _ModeTile(
@@ -53,7 +53,7 @@ class _CastScreenState extends State<CastScreen> {
             onTap: () => setState(() => _mode = ConnectionMode.wifi),
           ),
           const SizedBox(height: 12),
-          const SheetCard(
+          SheetCard(
             child: Row(
               children: [
                 Icon(Icons.info_outline, color: AppColors.purpleDark),
@@ -65,13 +65,13 @@ class _CastScreenState extends State<CastScreen> {
                       Text(
                         'No internet required',
                         style: TextStyle(
-                          color: AppColors.ink,
+                          color: context.kc.ink,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
                       Text(
                         'K-Cast works on a local network without mobile data.',
-                        style: TextStyle(color: AppColors.muted, fontSize: 13),
+                        style: TextStyle(color: context.kc.muted, fontSize: 13),
                       ),
                     ],
                   ),
@@ -115,7 +115,7 @@ class _ModeTile extends StatelessWidget {
     return FocusTap(
       onTap: onTap,
       child: SheetCard(
-        borderColor: selected ? AppColors.purple : AppColors.border,
+        borderColor: selected ? AppColors.purple : context.kc.border,
         child: Row(
           children: [
             Icon(icon, color: AppColors.purpleDark, size: 32),
@@ -126,8 +126,8 @@ class _ModeTile extends StatelessWidget {
                 children: [
                   Text(
                     title,
-                    style: const TextStyle(
-                      color: AppColors.ink,
+                    style: TextStyle(
+                      color: context.kc.ink,
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
                     ),
@@ -136,14 +136,14 @@ class _ModeTile extends StatelessWidget {
                   Text(
                     subtitle,
                     style:
-                        const TextStyle(color: AppColors.muted, fontSize: 13),
+                        TextStyle(color: context.kc.muted, fontSize: 13),
                   ),
                 ],
               ),
             ),
             Icon(
               selected ? Icons.check_circle : Icons.radio_button_unchecked,
-              color: selected ? AppColors.purple : AppColors.muted,
+              color: selected ? AppColors.purple : context.kc.muted,
             ),
           ],
         ),
