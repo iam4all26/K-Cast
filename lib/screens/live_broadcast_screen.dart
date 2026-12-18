@@ -8,6 +8,7 @@ import '../models/connection_mode.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 import '../widgets/appearance_sheet.dart';
+import 'log_screen.dart';
 import 'qr_pairing_screen.dart';
 import 'viewer_management_screen.dart';
 
@@ -283,6 +284,19 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                           }
                         },
                       ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.bug_report_outlined,
+                          color: AppColors.purple),
+                      title: const Text('Diagnostic log'),
+                      subtitle: const Text('View and copy the log'),
+                      onTap: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                              builder: (_) => const LogScreen()),
+                        );
+                      },
+                    ),
                     ListTile(
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.brightness_6_outlined,

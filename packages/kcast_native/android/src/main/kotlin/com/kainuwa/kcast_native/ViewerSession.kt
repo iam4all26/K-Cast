@@ -28,7 +28,13 @@ class ViewerSession(
     private val onClosed: (String?) -> Unit,
     private val onResize: (Int, Int) -> Unit = { _, _ -> },
     /** Once a second: a short status line and how many pictures were shown so far. */
-    private val onStats: (String, Int) -> Unit = { _, _ -> }
+    private val onStats: (String, Int, Int) -> Unit = { _, _, _ -> },
+    /** Decoder tried first (the one that worked last time on this device). */
+    private val preferredDecoder: String? = null,
+    /** Decoders that showed nothing before: skipped, so joining is quick. */
+    private val skipDecoders: Set<String> = emptySet(),
+    /** Called with a decoder's name and whether it produced pictures. */
+    private val onDecoderResult: (String, Boolean) -> Unit = { _, _ -> }
 ) {
     var width = 0
         private set
@@ -73,6 +79,30 @@ class ViewerSession(
 
     @Volatile
     private var udpActive = false
+
+    @Volatile
+    private var goodReported = false
+
+    // How far behind the broadcaster the picture is running.
+    @Volatile
+    private var firstArrivalMs = 0L
+
+    @Volatile
+    private var firstPtsUs = 0L
+
+    @Volatile
+    private var lagMs = 0L
+
+    private fun noteFrame(ptsUs: Long) {
+        val now = System.currentTimeMillis()
+        if (firstArrivalMs == 0L) {
+            firstArrivalMs = now
+            firstPtsUs = ptsUs
+            return
+        }
+        val lag = (now - firstArrivalMs) - (ptsUs - firstPtsUs) / 1000
+        lagMs = if (lag > 0) lag else 0
+    }
 
     private fun explain(line: String): String = when (line) {
         "ERR pin" -> "Wrong PIN."
@@ -182,6 +212,8 @@ class ViewerSession(
     /** Starts decoding into [surface]. Call after a successful [connect]. */
     fun start(surface: Surface) {
         outSurface = surface
+        badDecoders.addAll(skipDecoders)
+        if (decoderNames().all { it in badDecoders }) badDecoders.clear()
         codec = createDecoder(surface)
         Thread({ readLoop() }, "kcast-viewer-read").start()
         Thread({ watchdog() }, "kcast-viewer-watch").start()
@@ -240,6 +272,7 @@ class ViewerSession(
                 now = System.currentTimeMillis()
                 lastRx = now
                 active = true
+                if (!udpActive) KLog.add("viewer", "video is arriving over UDP")
                 udpActive = true
                 rx.accept(buf, packet.length, now)
             } catch (e: SocketTimeoutException) {
@@ -303,6 +336,7 @@ class ViewerSession(
     ) {
         try {
             val plain = c.openAt(kind, pts, sealed, frameId.toLong() and 0xFFFFFFFFL)
+            noteFrame(pts)
             if (kind == UdpVideo.KIND_KEY) {
                 // Key frame unit: width, height, SPS/PPS length, SPS/PPS, frame.
                 val bb = ByteBuffer.wrap(plain)
@@ -369,7 +403,9 @@ class ViewerSession(
         } catch (e: Exception) {
             // Fall back to the default decoder below.
         }
-        return hardware + software
+        val all = hardware + software
+        val first = preferredDecoder
+        return if (first != null && first in all) listOf(first) + all.filter { it != first } else all
     }
 
     private fun createDecoder(surface: Surface): MediaCodec {
@@ -434,12 +470,15 @@ class ViewerSession(
                     c.start()
                     freeInputs = inputs
                     lastConfig = null
+                    KLog.add("viewer", "decoder started: ${name ?: "default"}${if (lowLatency) " (low-latency)" else ""} at ${width}x$height")
                     decoderName = name ?: "default"
+                    goodReported = false
                     inCount.set(0)
                     outCount.set(0)
                     decoderStarted = System.currentTimeMillis()
                     return c
                 } catch (e: Exception) {
+                    KLog.add("viewer", "decoder refused: ${name ?: "default"}${if (lowLatency) " (low-latency)" else ""}: ${e.message}")
                     failures.append(name ?: "default")
                         .append(if (lowLatency) " (low-latency)" else "")
                         .append(": ")
@@ -477,6 +516,7 @@ class ViewerSession(
         }
         width = w
         height = h
+        firstArrivalMs = 0L
         synchronized(swapLock) {
             codec = createDecoder(surface)
         }
@@ -492,6 +532,7 @@ class ViewerSession(
                 val type = packet.type
                 val pts = packet.pts
                 val payload = packet.data
+                if (type == 1 || type == 2) noteFrame(pts)
 
                 if (type == 3) {
                     val parts = String(payload).split(" ")
@@ -535,6 +576,7 @@ class ViewerSession(
      */
     private fun watchdog() {
         var lastStat = 0L
+        var statTick = 0
         while (!closed) {
             try {
                 Thread.sleep(500)
@@ -544,13 +586,20 @@ class ViewerSession(
             val now = System.currentTimeMillis()
             val out = outCount.get()
             val inn = inCount.get()
-            if (out == 0L && inn >= 15 && now - decoderStarted > 2500) {
+            if (out > 0L && !goodReported) {
+                goodReported = true
+                KLog.add("viewer", "first picture shown by $decoderName after ${now - decoderStarted} ms")
+                onDecoderResult(decoderName, true)
+            }
+            if (out == 0L && inn >= 10 && now - decoderStarted > 1800) {
                 if (!switchDecoder()) return
             }
             if (now - lastStat >= 1000) {
                 lastStat = now
                 val transport = if (udpActive) "UDP" else "TCP"
-                onStats("$decoderName | $transport | in $inn | shown $out", out.toInt())
+                statTick++
+                if (statTick % 5 == 0) KLog.add("viewer", "$decoderName $transport in=$inn shown=$out behind=${lagMs}ms")
+                onStats("$decoderName | $transport | in $inn | shown $out | behind ${lagMs / 1000.0}s", out.toInt(), lagMs.toInt())
             }
         }
     }
@@ -560,6 +609,8 @@ class ViewerSession(
         synchronized(swapLock) {
             if (closed) return false
             badDecoders.add(decoderName)
+            KLog.add("viewer", "$decoderName gave no picture, trying another decoder")
+            onDecoderResult(decoderName, false)
             val old = codec
             codec = null
             if (old != null) {
@@ -588,6 +639,7 @@ class ViewerSession(
 
     private fun finish(message: String?) {
         if (closed) return
+        KLog.add("viewer", "ended: ${message ?: "disconnected"}")
         close()
         onClosed(message)
     }

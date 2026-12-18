@@ -90,6 +90,14 @@ class UpdateChecker {
       if (current <= 0) return;
       final url = await _configuredUrl();
       final info = url.isEmpty ? null : await _fetch(url);
+      KcastNative.log(
+        'update',
+        url.isEmpty
+            ? 'update check is off (no address set)'
+            : info == null
+                ? 'update file not reachable (build $current)'
+                : 'build $current, latest ${info.latestBuild}, minimum ${info.minBuild}',
+      );
 
       var minBuild = 0;
       var downloadUrl = '';

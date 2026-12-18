@@ -108,6 +108,7 @@ class CaptureService : Service() {
     private var curLongSide = 1280
     private var rotationRunnable: Runnable? = null
     private var pinRunnable: Runnable? = null
+    private var logTick = 0
     private var pinEnabled = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -159,6 +160,7 @@ class CaptureService : Service() {
 
     private fun startCapture(intent: Intent) {
         if (running) return
+        KLog.add("cast", "starting broadcast")
 
         // A foreground service must call startForeground quickly, so do it first.
         createChannels()
@@ -308,6 +310,10 @@ class CaptureService : Service() {
             lastError = null
             viewers = 0
             frames.set(0)
+            KLog.add(
+                "cast",
+                "broadcast started: ${width}x$height, $qualityName, ${curFps} fps, ${curBitrate / 1000} kbps, PIN ${if (usePin) "on" else "off"}, approval ${if (requireApproval) "on" else "off"}"
+            )
             CaptureEvents.emit(
                 mapOf(
                     "event" to "started",
@@ -322,6 +328,8 @@ class CaptureService : Service() {
                     if (!running) return
                     val fps2 = frames.getAndSet(0)
                     val kbps = ((server?.takeSentBytes() ?: 0L) * 8L / 1000L).toInt()
+                    logTick++
+                    if (logTick % 10 == 0) KLog.add("cast", "fps=$fps2 sent=${kbps} kbps viewers=$viewers")
                     CaptureEvents.emit(
                         mapOf(
                             "event" to "stats",
@@ -477,12 +485,14 @@ class CaptureService : Service() {
         curFps = newFps.coerceIn(5, 60)
         qualityName = q
         fpsValue = curFps
+        KLog.add("cast", "quality changed: $q, $curFps fps")
         applyEncoder(captureSize(curLongSide))
     }
 
     /** Switches the join approval on or off for devices that join from now on. */
     fun setRequireApproval(value: Boolean) {
         approvalRequired = value
+        KLog.add("cast", "approve each viewer: ${if (value) "on" else "off"}")
         server?.requireApproval = value
     }
 
@@ -492,6 +502,7 @@ class CaptureService : Service() {
         val fresh = newPin()
         pin = fresh
         server?.setPin(fresh)
+        KLog.add("cast", "new PIN made on request")
         CaptureEvents.emit(mapOf("event" to "pin", "pin" to fresh))
         pinRunnable?.let {
             mainHandler.removeCallbacks(it)
@@ -526,6 +537,7 @@ class CaptureService : Service() {
             } catch (e: Exception) {
                 // Ignore.
             }
+            KLog.add("cast", "picture size changed to ${width}x$height")
             CaptureEvents.emit(
                 mapOf("event" to "resized", "width" to width, "height" to height)
             )
@@ -555,6 +567,7 @@ class CaptureService : Service() {
     }
 
     private fun fail(message: String) {
+        KLog.add("cast", "ERROR: $message")
         lastError = message
         CaptureEvents.emit(mapOf("event" to "error", "message" to message))
         stopCapture()
@@ -629,6 +642,7 @@ class CaptureService : Service() {
         admissionOpen = true
 
         if (wasRunning) {
+            KLog.add("cast", "broadcast stopped")
             CaptureEvents.emit(mapOf("event" to "stopped"))
         }
 

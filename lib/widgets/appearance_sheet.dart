@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../screens/log_screen.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_controller.dart';
 
@@ -34,7 +35,7 @@ Future<void> showAppearanceSheet(BuildContext context) {
                   child: Align(
                     alignment: Alignment.centerLeft,
                     child: Text(
-                      'Appearance',
+                      'Settings',
                       style: TextStyle(
                         fontSize: 18,
                         fontWeight: FontWeight.w700,
@@ -48,6 +49,18 @@ Future<void> showAppearanceSheet(BuildContext context) {
                     'Always light'),
                 option(ThemeMode.dark, Icons.dark_mode_outlined, 'Dark',
                     'Always dark'),
+                ListTile(
+                  leading: const Icon(Icons.bug_report_outlined,
+                      color: AppColors.purple),
+                  title: const Text('Diagnostic log'),
+                  subtitle: const Text('View and copy the log to find problems'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(builder: (_) => const LogScreen()),
+                    );
+                  },
+                ),
                 const SizedBox(height: 8),
               ],
             );

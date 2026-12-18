@@ -142,7 +142,10 @@ class StreamServer(
     }
 
     private fun registerFailure() {
-        if (failures.incrementAndGet() >= 5) {
+        val n = failures.incrementAndGet()
+        KLog.add("server", "wrong PIN attempt ($n of 5)")
+        if (n >= 5) {
+            KLog.add("server", "too many wrong PINs: joining is locked for 5 minutes")
             // Too many wrong PINs: stop all joins for five minutes.
             lockedUntil = System.currentTimeMillis() + 5 * 60 * 1000L
             failures.set(0)
@@ -259,6 +262,7 @@ class StreamServer(
     }
 
     private fun refuse(socket: Socket, reason: String) {
+        KLog.add("server", "refused ${socket.inetAddress?.hostAddress}: $reason")
         try {
             socket.getOutputStream().write("ERR $reason\n".toByteArray())
             socket.getOutputStream().flush()
@@ -357,6 +361,7 @@ class StreamServer(
 
             val address = socket.inetAddress?.hostAddress ?: "unknown"
             val id = nextId.incrementAndGet()
+            KLog.add("server", "PIN check passed for '$name' ($address)")
 
             if (requireApproval) {
                 val request = Pending()
@@ -385,6 +390,7 @@ class StreamServer(
                 refuse(socket, "full")
                 return
             }
+            KLog.add("server", "'$name' admitted (${clients.size} watching)")
             val out = socket.getOutputStream()
             out.write("OK\n".toByteArray())
             out.flush()
@@ -468,6 +474,7 @@ class StreamServer(
 
     private fun removeClient(client: Client) {
         if (clients.remove(client) && !closed) {
+            KLog.add("server", "'${client.name}' left (${clients.size} watching)")
             onViewersChanged()
         }
     }
@@ -582,6 +589,7 @@ class StreamServer(
                         Thread.sleep(20)
                     }
                     useUdp = udpAddr != null
+                    KLog.add("server", "'$name' video path: ${if (useUdp) "UDP" else "TCP (no UDP reply in 3 s)"}")
                     lastHeardMs = System.currentTimeMillis()
                     // Start clean: everything queued while waiting is old now.
                     needsKey = true

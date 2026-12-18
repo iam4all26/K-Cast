@@ -225,6 +225,32 @@ class KcastNative {
     }
   }
 
+  /// The diagnostic log (newest last).
+  static Future<String> getLog() async {
+    try {
+      return await _methods.invokeMethod<String>('getLog') ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static Future<void> clearLog() async {
+    try {
+      await _methods.invokeMethod<bool>('clearLog');
+    } catch (_) {
+      // Ignore.
+    }
+  }
+
+  /// Adds a line to the diagnostic log. Never include PINs or other secrets.
+  static Future<void> log(String tag, String message) async {
+    try {
+      await _methods.invokeMethod<bool>('log', {'tag': tag, 'message': message});
+    } catch (_) {
+      // Logging must never break the app.
+    }
+  }
+
   /// Small saved settings (for example the theme choice). Null if nothing is saved.
   static Future<String?> getPref(String key) async {
     try {

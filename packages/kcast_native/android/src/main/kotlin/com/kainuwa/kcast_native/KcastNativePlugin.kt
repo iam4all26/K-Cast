@@ -54,6 +54,12 @@ class KcastNativePlugin :
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         appContext = binding.applicationContext
+        try {
+            val pi = binding.applicationContext.packageManager.getPackageInfo(binding.applicationContext.packageName, 0)
+            KLog.add("app", "K-Cast ${pi.versionName} (build ${buildNumber(pi)}) on ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+        } catch (e: Exception) {
+            KLog.add("app", "started on ${Build.MODEL}")
+        }
         textures = binding.textureRegistry
         methodChannel = MethodChannel(binding.binaryMessenger, "com.kainuwa.cast/capture").also {
             it.setMethodCallHandler(this)
@@ -188,6 +194,15 @@ class KcastNativePlugin :
                 } else {
                     result.success(false)
                 }
+            }
+            "getLog" -> result.success(KLog.text())
+            "clearLog" -> {
+                KLog.clear()
+                result.success(true)
+            }
+            "log" -> {
+                KLog.add(call.argument<String>("tag") ?: "app", call.argument<String>("message") ?: "")
+                result.success(true)
             }
             "getPref" -> {
                 val key = call.argument<String>("key")
@@ -404,6 +419,10 @@ class KcastNativePlugin :
         }
         disconnectViewer()
 
+        val prefs = appContext?.getSharedPreferences("kcast_prefs", Context.MODE_PRIVATE)
+        val savedGood = prefs?.getString("dec_good", null)
+        val savedBad = (prefs?.getString("dec_bad", null) ?: "").split(",").filter { it.isNotEmpty() }
+        KLog.add("viewer", "connecting to $host:$port")
         val session = ViewerSession(host, port, pin, deviceName, { message ->
             mainHandler.post {
                 viewer = null
@@ -421,15 +440,31 @@ class KcastNativePlugin :
                     mapOf("event" to "viewer_size", "width" to w, "height" to h)
                 )
             }
-        }, { text, shown ->
+        }, { text, shown, lag ->
             mainHandler.post {
                 CaptureEvents.emit(
-                    mapOf("event" to "viewer_debug", "message" to text, "width" to shown)
+                    mapOf(
+                        "event" to "viewer_debug",
+                        "message" to text,
+                        "width" to shown,
+                        "height" to lag
+                    )
                 )
             }
+        }, savedGood, savedBad.toSet(), { decoder, worked ->
+            // Remember which decoder works on this device, so joining is quick next time.
+            val bad = (prefs?.getString("dec_bad", null) ?: "").split(",").filter { it.isNotEmpty() }.toMutableSet()
+            if (worked) {
+                bad.remove(decoder)
+                prefs?.edit()?.putString("dec_good", decoder)?.apply()
+            } else {
+                bad.add(decoder)
+            }
+            prefs?.edit()?.putString("dec_bad", bad.joinToString(","))?.apply()
         })
         Thread({
             val error = session.connect()
+            KLog.add("viewer", if (error == null) "joined: broadcast is ${session.width}x${session.height}" else "could not join: $error")
             mainHandler.post {
                 if (error != null) {
                     result.success(mapOf("error" to error))

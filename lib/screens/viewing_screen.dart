@@ -41,6 +41,7 @@ class _ViewingScreenState extends State<ViewingScreen> {
   bool _failed = false;
   String _debug = '';
   int _shown = -1; // pictures the decoder has shown so far
+  int _lagMs = 0; // how far behind the broadcaster the picture runs
 
   bool _immersive = false; // controls and system bars hidden
   _Mode _mode = _Mode.fit;
@@ -106,6 +107,7 @@ class _ViewingScreenState extends State<ViewingScreen> {
       setState(() {
         _debug = e.message ?? '';
         _shown = e.width;
+        _lagMs = e.height;
       });
       return;
     }
@@ -332,11 +334,13 @@ class _ViewingScreenState extends State<ViewingScreen> {
           children: [
             _topBar(connected),
             Expanded(child: connected ? _video() : _status()),
-            if (connected && _shown == 0 && _debug.isNotEmpty)
+            if (connected && _debug.isNotEmpty && (_shown == 0 || _lagMs > 1500))
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
                 child: Text(
-                  'No picture yet. Trying other video decoders...\n$_debug',
+                  _shown == 0
+                      ? 'No picture yet. Trying other video decoders...\n$_debug'
+                      : 'The picture is running behind.\n$_debug',
                   textAlign: TextAlign.center,
                   style: const TextStyle(color: Colors.white70, fontSize: 12),
                 ),
