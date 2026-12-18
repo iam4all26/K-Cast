@@ -1,6 +1,7 @@
 package com.kainuwa.kcast_native
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.view.Surface
@@ -146,42 +147,103 @@ class ViewerSession(
         Thread({ readLoop() }, "kcast-viewer-read").start()
     }
 
-    private fun createDecoder(surface: Surface): MediaCodec {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-        if (Build.VERSION.SDK_INT >= 30) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-        }
-        val inputs = LinkedBlockingQueue<Int>()
-        freeInputs = inputs
-        val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        c.setCallback(object : MediaCodec.Callback() {
-            override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-                inputs.offer(index)
+    /**
+     * All H.264 decoders on this device: hardware first, software last.
+     * Some projectors and TV boxes ship a hardware decoder that refuses
+     * certain sizes or options (error -1010), so we try them one by one.
+     */
+    private fun decoderNames(): List<String> {
+        val hardware = ArrayList<String>()
+        val software = ArrayList<String>()
+        try {
+            for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
+                if (info.isEncoder) continue
+                if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }) continue
+                val name = info.name
+                if (name.endsWith(".secure")) continue
+                val isSoftware = (Build.VERSION.SDK_INT >= 29 && info.isSoftwareOnly) ||
+                    name.startsWith("OMX.google.") || name.startsWith("c2.android.")
+                if (isSoftware) software.add(name) else hardware.add(name)
             }
+        } catch (e: Exception) {
+            // Fall back to the default decoder below.
+        }
+        return hardware + software
+    }
 
-            override fun onOutputBufferAvailable(
-                codec: MediaCodec,
-                index: Int,
-                info: MediaCodec.BufferInfo
-            ) {
+    private fun createDecoder(surface: Surface): MediaCodec {
+        val names = decoderNames()
+        val tries = ArrayList<String?>()
+        tries.addAll(names)
+        if (tries.isEmpty()) tries.add(null) // null = let Android choose
+        val failures = StringBuilder()
+
+        for (name in tries) {
+            // First with low latency (Android 11+), then without it.
+            val latencyModes = if (Build.VERSION.SDK_INT >= 30) listOf(true, false) else listOf(false)
+            for (lowLatency in latencyModes) {
+                var c: MediaCodec? = null
                 try {
-                    codec.releaseOutputBuffer(index, true)
+                    val format = MediaFormat.createVideoFormat(
+                        MediaFormat.MIMETYPE_VIDEO_AVC,
+                        width,
+                        height
+                    )
+                    if (lowLatency) {
+                        format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
+                    val inputs = LinkedBlockingQueue<Int>()
+                    c = if (name != null) {
+                        MediaCodec.createByCodecName(name)
+                    } else {
+                        MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    }
+                    c.setCallback(object : MediaCodec.Callback() {
+                        override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+                            inputs.offer(index)
+                        }
+
+                        override fun onOutputBufferAvailable(
+                            codec: MediaCodec,
+                            index: Int,
+                            info: MediaCodec.BufferInfo
+                        ) {
+                            try {
+                                codec.releaseOutputBuffer(index, true)
+                            } catch (e: Exception) {
+                                // Decoder was stopped.
+                            }
+                        }
+
+                        override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                            finish("Video decoder error: ${e.message}")
+                        }
+
+                        override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                            // Size is known from the handshake and resize packets.
+                        }
+                    })
+                    c.configure(format, surface, null, 0)
+                    c.start()
+                    freeInputs = inputs
+                    return c
                 } catch (e: Exception) {
-                    // Decoder was stopped.
+                    failures.append(name ?: "default")
+                        .append(if (lowLatency) " (low-latency)" else "")
+                        .append(": ")
+                        .append(e.message)
+                        .append("; ")
+                    try {
+                        c?.release()
+                    } catch (x: Exception) {
+                        // Ignore.
+                    }
                 }
             }
-
-            override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                finish("Video decoder error: ${e.message}")
-            }
-
-            override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                // Size is known from the handshake and resize packets.
-            }
-        })
-        c.configure(format, surface, null, 0)
-        c.start()
-        return c
+        }
+        throw IllegalStateException(
+            "no H.264 decoder accepted ${width}x$height. Tried: $failures"
+        )
     }
 
     /** The broadcaster rotated: rebuild the decoder at the new size. */
