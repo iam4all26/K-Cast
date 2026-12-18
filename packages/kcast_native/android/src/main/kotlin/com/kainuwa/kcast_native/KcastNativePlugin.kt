@@ -142,6 +142,18 @@ class KcastNativePlugin :
                 )
             )
             "localAddresses" -> result.success(localAddresses())
+            "getPref" -> {
+                val key = call.argument<String>("key")
+                val prefs = appContext?.getSharedPreferences("kcast_prefs", Context.MODE_PRIVATE)
+                result.success(if (key == null) null else prefs?.getString(key, null))
+            }
+            "setPref" -> {
+                val key = call.argument<String>("key")
+                val value = call.argument<String>("value")
+                val prefs = appContext?.getSharedPreferences("kcast_prefs", Context.MODE_PRIVATE)
+                if (key != null && value != null) prefs?.edit()?.putString(key, value)?.apply()
+                result.success(true)
+            }
             "keepScreenOn" -> {
                 val window = activityBinding?.activity?.window
                 if (window != null) {

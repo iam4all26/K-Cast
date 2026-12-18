@@ -182,6 +182,23 @@ class KcastNative {
     }
   }
 
+  /// Small saved settings (for example the theme choice). Null if nothing is saved.
+  static Future<String?> getPref(String key) async {
+    try {
+      return await _methods.invokeMethod<String>('getPref', {'key': key});
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> setPref(String key, String value) async {
+    try {
+      await _methods.invokeMethod<bool>('setPref', {'key': key, 'value': value});
+    } catch (_) {
+      // The setting still applies for this session.
+    }
+  }
+
   /// Shows the Android capture prompt and starts broadcasting.
   /// Returns null on success, otherwise a message to show the user.
   static Future<String?> startCapture({
