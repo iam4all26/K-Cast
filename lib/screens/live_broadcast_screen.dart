@@ -7,6 +7,7 @@ import '../models/broadcast_config.dart';
 import '../models/connection_mode.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
+import 'qr_pairing_screen.dart';
 import 'viewer_management_screen.dart';
 
 class LiveBroadcastScreen extends StatefulWidget {
@@ -31,6 +32,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   int _viewers = 0;
   int _port = 0;
   List<String> _addresses = const [];
+  final Map<int, BuildContext> _dialogs = <int, BuildContext>{};
 
   @override
   void initState() {
@@ -88,6 +90,15 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
 
   void _onEvent(CaptureEvent e) {
     if (!mounted) return;
+    if (e.type == 'viewer_request') {
+      _askApproval(e);
+      return;
+    }
+    if (e.type == 'viewer_request_end') {
+      final ctx = _dialogs.remove(e.id);
+      if (ctx != null && ctx.mounted) Navigator.of(ctx).pop();
+      return;
+    }
     if (e.type == 'stopped') {
       // Stopped from the notification or by Android.
       Navigator.of(context).popUntil((route) => route.isFirst);
@@ -112,6 +123,51 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     }
   }
 
+  Future<void> _askApproval(CaptureEvent e) async {
+    final answer = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        _dialogs[e.id] = ctx;
+        return AlertDialog(
+          title: const Text('Viewer wants to join'),
+          content: Text(
+            '${e.name ?? 'A device'} (${e.address ?? 'unknown address'}) '
+            'is asking to watch your screen.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Reject'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Approve'),
+            ),
+          ],
+        );
+      },
+    );
+    _dialogs.remove(e.id);
+    if (answer == true) {
+      KcastNative.approveViewer(e.id);
+    } else {
+      KcastNative.rejectViewer(e.id);
+    }
+  }
+
+  void _openQr() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => QrPairingScreen(
+          hosts: _addresses,
+          port: _port == 0 ? KcastNative.defaultPort : _port,
+          pin: widget.config.pin,
+        ),
+      ),
+    );
+  }
+
   Future<void> _stop() async {
     await KcastNative.stopCapture();
     if (!mounted) return;
@@ -133,6 +189,10 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     return GradientPage(
       title: 'Live Broadcast',
       actions: [
+        IconButton(
+          icon: const Icon(Icons.qr_code_2, color: Colors.white),
+          onPressed: _openQr,
+        ),
         IconButton(
           icon: const Icon(Icons.people_outline, color: Colors.white),
           onPressed: _openViewers,
@@ -322,9 +382,9 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
           ),
           const SizedBox(height: 18),
           const PreviewNote(
-            'Streaming works on your local network only for now. The link is '
-            'not encrypted yet and viewers join by typing the address above. '
-            'QR, discovery and encryption come in the next steps.',
+            'Viewers can scan the QR code, find you under Nearby, or type the '
+            'address above. The link is not encrypted yet: use it only on '
+            'networks you trust.',
           ),
         ],
       ),

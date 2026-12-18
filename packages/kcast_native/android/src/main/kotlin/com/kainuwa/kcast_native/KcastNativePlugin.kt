@@ -46,6 +46,7 @@ class KcastNativePlugin :
     private var pendingArgs: Map<*, *>? = null
 
     private var viewer: ViewerSession? = null
+    private var browser: ServiceBrowser? = null
     private var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
     private var viewerSurface: Surface? = null
 
@@ -70,6 +71,8 @@ class KcastNativePlugin :
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         disconnectViewer()
+        browser?.stop()
+        browser = null
         methodChannel?.setMethodCallHandler(null)
         eventChannel?.setStreamHandler(null)
         methodChannel = null
@@ -132,10 +135,40 @@ class KcastNativePlugin :
                     "height" to CaptureService.height,
                     "viewers" to CaptureService.viewers,
                     "port" to CaptureService.port,
+                    "admissionOpen" to CaptureService.admissionOpen,
                     "error" to CaptureService.lastError
                 )
             )
             "localAddresses" -> result.success(localAddresses())
+            "deviceName" -> result.success("${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            "startDiscovery" -> {
+                startDiscovery()
+                result.success(true)
+            }
+            "stopDiscovery" -> {
+                browser?.stop()
+                browser = null
+                result.success(true)
+            }
+            "approveViewer" -> {
+                CaptureService.instance?.decide(call.argument<Int>("id") ?: -1, true)
+                result.success(true)
+            }
+            "rejectViewer" -> {
+                CaptureService.instance?.decide(call.argument<Int>("id") ?: -1, false)
+                result.success(true)
+            }
+            "removeViewer" -> {
+                CaptureService.instance?.removeViewer(call.argument<Int>("id") ?: -1)
+                result.success(true)
+            }
+            "setAdmission" -> {
+                CaptureService.instance?.setAdmissionOpen(call.argument<Boolean>("open") != false)
+                result.success(true)
+            }
+            "listViewers" -> result.success(
+                CaptureService.instance?.viewerList() ?: emptyList<Map<String, Any>>()
+            )
             "connectViewer" -> connectViewer(call, result)
             "disconnectViewer" -> {
                 disconnectViewer()
@@ -143,6 +176,28 @@ class KcastNativePlugin :
             }
             else -> result.notImplemented()
         }
+    }
+
+    private fun startDiscovery() {
+        val context = appContext ?: return
+        browser?.stop()
+        val b = ServiceBrowser(
+            context,
+            { name, host, port, pinRequired ->
+                CaptureEvents.emit(
+                    mapOf(
+                        "event" to "discovered",
+                        "name" to name,
+                        "host" to host,
+                        "port" to port,
+                        "pinRequired" to pinRequired
+                    )
+                )
+            },
+            { name -> CaptureEvents.emit(mapOf("event" to "lost", "name" to name)) }
+        )
+        browser = b
+        b.start()
     }
 
     private fun localAddresses(): List<String> {
@@ -223,6 +278,10 @@ class KcastNativePlugin :
                 putExtra(CaptureService.EXTRA_QUALITY, (args?.get("quality") as? String) ?: "720p")
                 putExtra(CaptureService.EXTRA_FPS, (args?.get("fps") as? Number)?.toInt() ?: 30)
                 putExtra(
+                    CaptureService.EXTRA_REQUIRE_APPROVAL,
+                    (args?.get("requireApproval") as? Boolean) ?: true
+                )
+                putExtra(
                     CaptureService.EXTRA_MAX_VIEWERS,
                     (args?.get("maxViewers") as? Number)?.toInt() ?: 10
                 )
@@ -261,6 +320,7 @@ class KcastNativePlugin :
         val host = call.argument<String>("host")
         val port = call.argument<Int>("port")
         val pin = call.argument<String>("pin") ?: ""
+        val deviceName = call.argument<String>("name") ?: "Android device"
         val registry = textures
         if (host == null || port == null || registry == null) {
             result.success(mapOf("error" to "Missing connection details."))
@@ -268,7 +328,7 @@ class KcastNativePlugin :
         }
         disconnectViewer()
 
-        val session = ViewerSession(host, port, pin) { message ->
+        val session = ViewerSession(host, port, pin, deviceName) { message ->
             mainHandler.post {
                 viewer = null
                 releaseTexture()

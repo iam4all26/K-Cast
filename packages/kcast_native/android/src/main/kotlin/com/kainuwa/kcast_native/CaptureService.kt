@@ -31,17 +31,23 @@ class CaptureService : Service() {
     companion object {
         const val ACTION_START = "com.kainuwa.kcast_native.START"
         const val ACTION_STOP = "com.kainuwa.kcast_native.STOP"
+        const val ACTION_DECIDE = "com.kainuwa.kcast_native.DECIDE"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "data"
         const val EXTRA_QUALITY = "quality"
         const val EXTRA_FPS = "fps"
         const val EXTRA_MAX_VIEWERS = "max_viewers"
         const val EXTRA_PIN = "pin"
+        const val EXTRA_REQUIRE_APPROVAL = "require_approval"
+        const val EXTRA_REQUEST_ID = "request_id"
+        const val EXTRA_APPROVE = "approve"
 
         const val STREAM_PORT = 47800
 
         private const val CHANNEL_ID = "kcast_capture"
+        private const val REQUEST_CHANNEL_ID = "kcast_requests"
         private const val NOTIFICATION_ID = 7001
+        private const val REQUEST_NOTIFICATION_BASE = 8000
 
         @Volatile
         var running = false
@@ -59,6 +65,9 @@ class CaptureService : Service() {
         var port = 0
 
         @Volatile
+        var admissionOpen = true
+
+        @Volatile
         var lastError: String? = null
 
         @Volatile
@@ -72,6 +81,7 @@ class CaptureService : Service() {
     private var encoder: VideoEncoder? = null
     private var inputSurface: Surface? = null
     private var server: StreamServer? = null
+    private var announcer: ServiceAnnouncer? = null
     private var statsRunnable: Runnable? = null
     private val frames = AtomicInteger(0)
 
@@ -81,6 +91,13 @@ class CaptureService : Service() {
         when (intent?.action) {
             ACTION_START -> startCapture(intent)
             ACTION_STOP -> stopCapture()
+            ACTION_DECIDE -> {
+                decide(
+                    intent.getIntExtra(EXTRA_REQUEST_ID, -1),
+                    intent.getBooleanExtra(EXTRA_APPROVE, false)
+                )
+                if (!running) stopSelf()
+            }
             else -> stopSelf()
         }
         return START_NOT_STICKY
@@ -99,11 +116,27 @@ class CaptureService : Service() {
         if (!paused) encoder?.requestKeyFrame()
     }
 
+    fun decide(id: Int, approve: Boolean) {
+        server?.decide(id, approve)
+        cancelRequestNotification(id)
+    }
+
+    fun removeViewer(id: Int) {
+        server?.removeViewer(id)
+    }
+
+    fun setAdmissionOpen(open: Boolean) {
+        admissionOpen = open
+        server?.admissionOpen = open
+    }
+
+    fun viewerList(): List<Map<String, Any>> = server?.viewerList() ?: emptyList()
+
     private fun startCapture(intent: Intent) {
         if (running) return
 
         // A foreground service must call startForeground quickly, so do it first.
-        createChannel()
+        createChannels()
         try {
             val notification = buildNotification()
             if (Build.VERSION.SDK_INT >= 29) {
@@ -136,6 +169,7 @@ class CaptureService : Service() {
         val fps = intent.getIntExtra(EXTRA_FPS, 30)
         val maxViewers = intent.getIntExtra(EXTRA_MAX_VIEWERS, 10)
         val pin = intent.getStringExtra(EXTRA_PIN)
+        val requireApproval = intent.getBooleanExtra(EXTRA_REQUIRE_APPROVAL, true)
         val longSide: Int
         val bitrate: Int
         when (quality) {
@@ -176,21 +210,42 @@ class CaptureService : Service() {
             width = size.first
             height = size.second
 
+            admissionOpen = true
             val srv = StreamServer(
                 STREAM_PORT,
                 width,
                 height,
                 pin,
                 maxViewers,
-                { count ->
-                    viewers = count
-                    CaptureEvents.emit(mapOf("event" to "viewers", "viewers" to count))
+                requireApproval,
+                {
+                    viewers = server?.viewerCount() ?: 0
+                    CaptureEvents.emit(mapOf("event" to "viewers", "viewers" to viewers))
                 },
-                { encoder?.requestKeyFrame() }
+                { encoder?.requestKeyFrame() },
+                { id, name, address ->
+                    CaptureEvents.emit(
+                        mapOf(
+                            "event" to "viewer_request",
+                            "id" to id,
+                            "name" to name,
+                            "address" to address
+                        )
+                    )
+                    showRequestNotification(id, name)
+                },
+                { id ->
+                    cancelRequestNotification(id)
+                    CaptureEvents.emit(mapOf("event" to "viewer_request_end", "id" to id))
+                }
             )
             srv.start()
             server = srv
             port = srv.boundPort
+
+            val ann = ServiceAnnouncer(applicationContext)
+            ann.register("K-Cast ${Build.MODEL}", port, pin != null)
+            announcer = ann
 
             val enc = VideoEncoder(width, height, bitrate, fps, object : VideoEncoder.Listener {
                 override fun onConfig(data: ByteArray) {
@@ -286,6 +341,13 @@ class CaptureService : Service() {
         statsRunnable = null
 
         try {
+            announcer?.unregister()
+        } catch (e: Exception) {
+            // Ignore.
+        }
+        announcer = null
+
+        try {
             virtualDisplay?.release()
         } catch (e: Exception) {
             // Already released.
@@ -330,6 +392,7 @@ class CaptureService : Service() {
         height = 0
         viewers = 0
         port = 0
+        admissionOpen = true
 
         if (wasRunning) {
             CaptureEvents.emit(mapOf("event" to "stopped"))
@@ -344,7 +407,7 @@ class CaptureService : Service() {
         stopSelf()
     }
 
-    private fun createChannel() {
+    private fun createChannels() {
         if (Build.VERSION.SDK_INT >= 26) {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val channel = NotificationChannel(
@@ -354,13 +417,25 @@ class CaptureService : Service() {
             )
             channel.description = "Shown while K-Cast is sharing your screen"
             manager.createNotificationChannel(channel)
+
+            val requests = NotificationChannel(
+                REQUEST_CHANNEL_ID,
+                "K-Cast join requests",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            requests.description = "Asks you to approve devices that want to watch"
+            manager.createNotificationChannel(requests)
         }
+    }
+
+    private fun pendingFlags(): Int {
+        return PendingIntent.FLAG_UPDATE_CURRENT or
+            (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
     }
 
     @Suppress("DEPRECATION")
     private fun buildNotification(): Notification {
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-            (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
+        val flags = pendingFlags()
 
         val stopIntent = Intent(this, CaptureService::class.java).apply {
             action = ACTION_STOP
@@ -389,5 +464,53 @@ class CaptureService : Service() {
             builder.setContentIntent(openPending)
         }
         return builder.build()
+    }
+
+    private fun decisionIntent(id: Int, approve: Boolean): PendingIntent {
+        val intent = Intent(this, CaptureService::class.java)
+        intent.action = ACTION_DECIDE
+        intent.putExtra(EXTRA_REQUEST_ID, id)
+        intent.putExtra(EXTRA_APPROVE, approve)
+        val code = 100 + id * 2 + (if (approve) 1 else 0)
+        return PendingIntent.getService(this, code, intent, pendingFlags())
+    }
+
+    /** Lets the broadcaster approve or reject while using another app. */
+    @Suppress("DEPRECATION")
+    private fun showRequestNotification(id: Int, name: String) {
+        try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val builder = if (Build.VERSION.SDK_INT >= 26) {
+                Notification.Builder(this, REQUEST_CHANNEL_ID)
+            } else {
+                Notification.Builder(this)
+            }
+            builder
+                .setSmallIcon(android.R.drawable.ic_menu_share)
+                .setContentTitle("$name wants to watch your screen")
+                .setContentText("Approve to let this device see your screen.")
+                .setAutoCancel(true)
+                .addAction(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    "Reject",
+                    decisionIntent(id, false)
+                )
+                .addAction(android.R.drawable.ic_media_play, "Approve", decisionIntent(id, true))
+            if (Build.VERSION.SDK_INT < 26) {
+                builder.setPriority(Notification.PRIORITY_HIGH)
+            }
+            manager.notify(REQUEST_NOTIFICATION_BASE + id, builder.build())
+        } catch (e: Exception) {
+            // Notifications not allowed: the in-app dialog still works.
+        }
+    }
+
+    private fun cancelRequestNotification(id: Int) {
+        try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.cancel(REQUEST_NOTIFICATION_BASE + id)
+        } catch (e: Exception) {
+            // Ignore.
+        }
     }
 }

@@ -7,6 +7,7 @@ class BroadcastConfig {
     required this.fps,
     required this.maxViewers,
     this.pin,
+    this.requireApproval = true,
   });
 
   final ConnectionMode mode;
@@ -14,4 +15,5 @@ class BroadcastConfig {
   final int fps;
   final int maxViewers;
   final String? pin;
+  final bool requireApproval;
 }

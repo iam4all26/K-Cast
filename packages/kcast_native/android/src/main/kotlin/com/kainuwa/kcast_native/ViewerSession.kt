@@ -18,6 +18,7 @@ class ViewerSession(
     private val host: String,
     private val port: Int,
     private val pin: String,
+    private val name: String,
     private val onClosed: (String?) -> Unit
 ) {
     var width = 0
@@ -38,11 +39,14 @@ class ViewerSession(
         try {
             val s = Socket()
             s.tcpNoDelay = true
-            s.connect(InetSocketAddress(host, port), 5000)
-            s.soTimeout = 5000
+            s.connect(InetSocketAddress(host, port), 3000)
+            // Waiting for the broadcaster to approve can take up to 30 seconds.
+            s.soTimeout = 40000
             socket = s
             val out = s.getOutputStream()
-            out.write("KCAST1 $pin\n".toByteArray())
+            val safePin = if (pin.isEmpty()) "-" else pin
+            val safeName = name.filter { !it.isISOControl() }.trim().take(40)
+            out.write("KCAST2 $safePin $safeName\n".toByteArray())
             out.flush()
             val ins = DataInputStream(BufferedInputStream(s.getInputStream(), 65536))
             input = ins
@@ -57,6 +61,12 @@ class ViewerSession(
             } else if (line == "ERR full") {
                 close()
                 return "This broadcast is full."
+            } else if (line == "ERR denied") {
+                close()
+                return "The broadcaster did not approve your request."
+            } else if (line == "ERR closed") {
+                close()
+                return "The broadcaster is not accepting new viewers right now."
             } else {
                 close()
                 return "Unexpected reply from the broadcaster."

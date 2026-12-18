@@ -34,6 +34,7 @@ class _CastingPermissionScreenState extends State<CastingPermissionScreen> {
       fps: cfg.fps,
       maxViewers: cfg.maxViewers,
       pin: cfg.pin,
+      requireApproval: cfg.requireApproval,
     );
     if (!mounted) return;
 

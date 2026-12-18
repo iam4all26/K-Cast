@@ -10,12 +10,12 @@ import '../theme/app_theme.dart';
 class ViewingScreen extends StatefulWidget {
   const ViewingScreen({
     super.key,
-    required this.host,
+    required this.hosts,
     required this.port,
     required this.pin,
   });
 
-  final String host;
+  final List<String> hosts;
   final int port;
   final String pin;
 
@@ -46,16 +46,28 @@ class _ViewingScreenState extends State<ViewingScreen> {
   }
 
   Future<void> _connect() async {
-    final r = await KcastNative.connectViewer(
-      host: widget.host,
-      port: widget.port,
-      pin: widget.pin,
-    );
+    final name = await KcastNative.deviceName();
+    ViewerConnection? r;
+    // Try each address from the QR code until one answers.
+    for (final host in widget.hosts) {
+      if (!mounted) return;
+      setState(() => _message = 'Connecting to $host...\n'
+          'If the broadcaster asks, wait for approval.');
+      r = await KcastNative.connectViewer(
+        host: host,
+        port: widget.port,
+        pin: widget.pin,
+        name: name,
+      );
+      final error = r.error;
+      // Only keep trying other addresses when the phone could not be reached.
+      if (error == null || !error.startsWith('Could not connect')) break;
+    }
     if (!mounted) return;
-    if (r.error != null || r.textureId == null) {
+    if (r == null || r.error != null || r.textureId == null) {
       setState(() {
         _failed = true;
-        _message = r.error ?? 'Could not connect.';
+        _message = r?.error ?? 'Could not connect.';
       });
       return;
     }

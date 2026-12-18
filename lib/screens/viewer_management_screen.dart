@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:kcast_native/kcast_native.dart';
 
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
@@ -13,15 +16,46 @@ class ViewerManagementScreen extends StatefulWidget {
 }
 
 class _ViewerManagementScreenState extends State<ViewerManagementScreen> {
-  // Demo names from the design mock-up. Real viewers arrive with networking.
-  final List<String> _viewers = [
-    'Infinix Note 30',
-    'TECNO Spark 20',
-    'Samsung A14',
-    'Redmi 12',
-    'Itel P55',
-  ];
+  StreamSubscription<CaptureEvent>? _sub;
+  List<ViewerInfo> _viewers = <ViewerInfo>[];
   bool _admissionOpen = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = KcastNative.events().listen((e) {
+      if (e.type == 'viewers') _refresh();
+    });
+    _refresh();
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    final list = await KcastNative.listViewers();
+    final status = await KcastNative.status();
+    if (!mounted) return;
+    setState(() {
+      _viewers = list;
+      _admissionOpen = status.admissionOpen;
+    });
+  }
+
+  Future<void> _remove(ViewerInfo v) async {
+    await KcastNative.removeViewer(v.id);
+    await _refresh();
+  }
+
+  Future<void> _toggleAdmission() async {
+    final next = !_admissionOpen;
+    await KcastNative.setAdmission(next);
+    if (!mounted) return;
+    setState(() => _admissionOpen = next);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -30,19 +64,23 @@ class _ViewerManagementScreenState extends State<ViewerManagementScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const PreviewNote('Demo viewers shown for the design preview.'),
+          PreviewNote(
+            _admissionOpen
+                ? 'New devices can ask to join.'
+                : 'New devices are blocked until you allow them again.',
+          ),
           const SizedBox(height: 12),
           if (_viewers.isEmpty)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 24),
               child: Center(
                 child: Text(
-                  'No viewers connected.',
+                  'No viewers connected yet.',
                   style: TextStyle(color: AppColors.muted),
                 ),
               ),
             ),
-          for (final name in _viewers)
+          for (final v in _viewers)
             Padding(
               padding: const EdgeInsets.only(bottom: 10),
               child: SheetCard(
@@ -58,23 +96,22 @@ class _ViewerManagementScreenState extends State<ViewerManagementScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            name,
+                            v.name,
                             style: const TextStyle(
                               color: AppColors.ink,
                               fontWeight: FontWeight.w700,
                             ),
                           ),
-                          const Text(
-                            'Viewing now',
-                            style: TextStyle(
+                          Text(
+                            'Viewing now  •  ${v.address}',
+                            style: const TextStyle(
                                 color: AppColors.green, fontSize: 13),
                           ),
                         ],
                       ),
                     ),
                     PopupMenuButton<String>(
-                      onSelected: (_) =>
-                          setState(() => _viewers.remove(name)),
+                      onSelected: (_) => _remove(v),
                       itemBuilder: (_) => const [
                         PopupMenuItem<String>(
                           value: 'remove',
@@ -90,7 +127,7 @@ class _ViewerManagementScreenState extends State<ViewerManagementScreen> {
           GradientButton(
             label: _admissionOpen ? 'Pause New Viewers' : 'Allow New Viewer',
             icon: _admissionOpen ? Icons.lock_outline : Icons.add,
-            onPressed: () => setState(() => _admissionOpen = !_admissionOpen),
+            onPressed: _toggleAdmission,
           ),
         ],
       ),

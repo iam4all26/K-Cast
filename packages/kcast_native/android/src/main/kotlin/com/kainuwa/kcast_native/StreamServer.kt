@@ -8,9 +8,12 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -18,8 +21,8 @@ import java.util.concurrent.atomic.AtomicLong
  * bytes are queued for every connected viewer.
  *
  * Protocol (TCP):
- *   viewer -> "KCAST1 <pin>\n"
- *   server -> "OK <width> <height>\n"  or  "ERR pin\n" / "ERR full\n"
+ *   viewer -> "KCAST2 <pin or -> <device name>\n"
+ *   server -> "OK <width> <height>\n"  or  "ERR pin|full|closed|denied\n"
  *   then packets: type(1) length(4) ptsUs(8) payload
  *   type 0 = SPS/PPS config, 1 = key frame, 2 = delta frame
  */
@@ -29,8 +32,11 @@ class StreamServer(
     private val height: Int,
     private val pin: String?,
     private val maxViewers: Int,
-    private val onViewerCount: (Int) -> Unit,
-    private val onNeedKeyFrame: () -> Unit
+    private val requireApproval: Boolean,
+    private val onViewersChanged: () -> Unit,
+    private val onNeedKeyFrame: () -> Unit,
+    private val onRequest: (id: Int, name: String, address: String) -> Unit,
+    private val onRequestEnd: (id: Int) -> Unit
 ) {
     @Volatile
     var boundPort: Int = 0
@@ -38,9 +44,15 @@ class StreamServer(
     @Volatile
     var paused: Boolean = false
 
+    /** When false, new devices are refused (spec: prevent / reopen admission). */
+    @Volatile
+    var admissionOpen: Boolean = true
+
     private var serverSocket: ServerSocket? = null
     private val clients = CopyOnWriteArrayList<Client>()
     private val admitLock = Any()
+    private val pending = ConcurrentHashMap<Int, Pending>()
+    private val nextId = AtomicInteger(0)
 
     @Volatile
     private var config: ByteArray? = null
@@ -50,6 +62,13 @@ class StreamServer(
     private val sentBytes = AtomicLong(0)
 
     private class Packet(val type: Int, val pts: Long, val data: ByteArray)
+
+    private class Pending {
+        val latch = CountDownLatch(1)
+
+        @Volatile
+        var approved = false
+    }
 
     fun start() {
         var ss = ServerSocket()
@@ -81,49 +100,122 @@ class StreamServer(
         }
     }
 
+    private fun refuse(socket: Socket, reason: String) {
+        try {
+            socket.getOutputStream().write("ERR $reason\n".toByteArray())
+            socket.getOutputStream().flush()
+        } catch (e: IOException) {
+            // Viewer already gone.
+        }
+        try {
+            socket.close()
+        } catch (e: IOException) {
+            // Ignore.
+        }
+    }
+
+    private fun cleanName(raw: String): String {
+        val cleaned = raw.filter { !it.isISOControl() }.trim().take(40)
+        return if (cleaned.isEmpty()) "Unknown device" else cleaned
+    }
+
     private fun handle(socket: Socket) {
+        var requestId = -1
         try {
             socket.tcpNoDelay = true
             socket.soTimeout = 5000
             val line = readLine(socket.getInputStream())
-            val out = socket.getOutputStream()
-            if (!line.startsWith("KCAST1")) {
+            if (!line.startsWith("KCAST2 ")) {
                 socket.close()
                 return
             }
-            val given = line.removePrefix("KCAST1").trim()
-            if (pin != null && !MessageDigest.isEqual(pin.toByteArray(), given.toByteArray())) {
+            val rest = line.removePrefix("KCAST2 ")
+            val space = rest.indexOf(' ')
+            val givenPin = if (space < 0) rest else rest.substring(0, space)
+            val name = cleanName(if (space < 0) "" else rest.substring(space + 1))
+
+            val expected = pin
+            if (expected != null &&
+                !MessageDigest.isEqual(expected.toByteArray(), givenPin.toByteArray())
+            ) {
                 Thread.sleep(1000) // Slows down PIN guessing.
-                out.write("ERR pin\n".toByteArray())
-                out.flush()
-                socket.close()
+                refuse(socket, "pin")
                 return
             }
-            val client = Client(socket)
+            if (!admissionOpen) {
+                refuse(socket, "closed")
+                return
+            }
+            if (clients.size >= maxViewers) {
+                refuse(socket, "full")
+                return
+            }
+
+            val address = socket.inetAddress?.hostAddress ?: "unknown"
+            val id = nextId.incrementAndGet()
+
+            if (requireApproval) {
+                val request = Pending()
+                pending[id] = request
+                requestId = id
+                onRequest(id, name, address)
+                val answered = request.latch.await(30, TimeUnit.SECONDS)
+                pending.remove(id)
+                requestId = -1
+                onRequestEnd(id)
+                if (!answered || !request.approved || closed) {
+                    refuse(socket, "denied")
+                    return
+                }
+            }
+
+            val client = Client(id, name, address, socket)
             var accepted = false
             synchronized(admitLock) {
-                if (clients.size < maxViewers) {
+                if (clients.size < maxViewers && admissionOpen && !closed) {
                     clients.add(client)
                     accepted = true
                 }
             }
             if (!accepted) {
-                out.write("ERR full\n".toByteArray())
-                out.flush()
-                socket.close()
+                refuse(socket, "full")
                 return
             }
+            val out = socket.getOutputStream()
             out.write("OK $width $height\n".toByteArray())
             out.flush()
             socket.soTimeout = 0
-            onViewerCount(clients.size)
+            onViewersChanged()
             client.start(config)
         } catch (e: Exception) {
+            if (requestId >= 0) {
+                pending.remove(requestId)
+                onRequestEnd(requestId)
+            }
             try {
                 socket.close()
             } catch (x: IOException) {
                 // Ignore.
             }
+        }
+    }
+
+    /** Broadcaster's answer to a join request. */
+    fun decide(id: Int, approve: Boolean) {
+        val request = pending[id] ?: return
+        request.approved = approve
+        request.latch.countDown()
+    }
+
+    fun removeViewer(id: Int) {
+        val client = clients.firstOrNull { it.id == id } ?: return
+        client.close()
+        removeClient(client)
+    }
+
+    fun viewerList(): List<Map<String, Any>> {
+        return clients.map {
+            mapOf<String, Any>("id" to it.id, "name" to it.name, "address" to it.address)
         }
     }
 
@@ -150,17 +242,24 @@ class StreamServer(
             // Ignore.
         }
         serverSocket = null
+        // Release anyone still waiting for approval.
+        for (p in pending.values) p.latch.countDown()
         for (c in clients) c.close()
         clients.clear()
     }
 
     private fun removeClient(client: Client) {
         if (clients.remove(client) && !closed) {
-            onViewerCount(clients.size)
+            onViewersChanged()
         }
     }
 
-    private inner class Client(private val socket: Socket) {
+    private inner class Client(
+        val id: Int,
+        val name: String,
+        val address: String,
+        private val socket: Socket
+    ) {
         private val queue = LinkedBlockingQueue<Packet>(90)
 
         @Volatile

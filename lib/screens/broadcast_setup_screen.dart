@@ -23,6 +23,7 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
   int _fps = 30;
   int _maxViewers = 10;
   bool _usePin = true;
+  bool _approve = true;
   late final String _pin;
 
   @override
@@ -178,6 +179,38 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
               ],
             ),
           ),
+          const SizedBox(height: 10),
+          SheetCard(
+            child: Row(
+              children: [
+                const Icon(Icons.how_to_reg_outlined,
+                    color: AppColors.purpleDark),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Approve each viewer',
+                        style: TextStyle(
+                          color: AppColors.ink,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        'Ask before a device can watch',
+                        style: TextStyle(color: AppColors.muted, fontSize: 13),
+                      ),
+                    ],
+                  ),
+                ),
+                Switch(
+                  value: _approve,
+                  onChanged: (v) => setState(() => _approve = v),
+                ),
+              ],
+            ),
+          ),
           const SizedBox(height: 22),
           GradientButton(
             label: 'Start Broadcast',
@@ -189,6 +222,7 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
                 fps: _fps,
                 maxViewers: _maxViewers,
                 pin: _usePin ? _pin : null,
+                requireApproval: _approve,
               );
               Navigator.of(context).push(
                 MaterialPageRoute<void>(

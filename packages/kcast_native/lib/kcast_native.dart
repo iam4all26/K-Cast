@@ -10,6 +10,7 @@ class CaptureStatus {
     required this.height,
     this.viewers = 0,
     this.port = 0,
+    this.admissionOpen = true,
     this.error,
   });
 
@@ -18,6 +19,7 @@ class CaptureStatus {
   final int height;
   final int viewers;
   final int port;
+  final bool admissionOpen;
   final String? error;
 
   factory CaptureStatus.fromMap(Map<dynamic, dynamic> m) {
@@ -27,13 +29,31 @@ class CaptureStatus {
       height: (m['height'] as num?)?.toInt() ?? 0,
       viewers: (m['viewers'] as num?)?.toInt() ?? 0,
       port: (m['port'] as num?)?.toInt() ?? 0,
+      admissionOpen: m['admissionOpen'] != false,
       error: m['error'] as String?,
     );
   }
 }
 
-/// Event from the native engine: started, stopped, stats, viewers, error,
-/// viewer_closed.
+/// A connected viewer, as seen by the broadcaster.
+class ViewerInfo {
+  const ViewerInfo({required this.id, required this.name, required this.address});
+
+  final int id;
+  final String name;
+  final String address;
+
+  factory ViewerInfo.fromMap(Map<dynamic, dynamic> m) {
+    return ViewerInfo(
+      id: (m['id'] as num?)?.toInt() ?? -1,
+      name: (m['name'] as String?) ?? 'Unknown device',
+      address: (m['address'] as String?) ?? '',
+    );
+  }
+}
+
+/// Event from the native engine. Types: started, stopped, stats, viewers,
+/// error, viewer_closed, viewer_request, viewer_request_end, discovered, lost.
 class CaptureEvent {
   const CaptureEvent({
     required this.type,
@@ -42,6 +62,12 @@ class CaptureEvent {
     this.height = 0,
     this.kbps = 0,
     this.viewers = 0,
+    this.id = -1,
+    this.port = 0,
+    this.pinRequired = false,
+    this.name,
+    this.address,
+    this.host,
     this.message,
   });
 
@@ -51,6 +77,12 @@ class CaptureEvent {
   final int height;
   final int kbps;
   final int viewers;
+  final int id;
+  final int port;
+  final bool pinRequired;
+  final String? name;
+  final String? address;
+  final String? host;
   final String? message;
 
   factory CaptureEvent.fromMap(Map<dynamic, dynamic> m) {
@@ -61,6 +93,12 @@ class CaptureEvent {
       height: (m['height'] as num?)?.toInt() ?? 0,
       kbps: (m['kbps'] as num?)?.toInt() ?? 0,
       viewers: (m['viewers'] as num?)?.toInt() ?? 0,
+      id: (m['id'] as num?)?.toInt() ?? -1,
+      port: (m['port'] as num?)?.toInt() ?? 0,
+      pinRequired: m['pinRequired'] == true,
+      name: m['name'] as String?,
+      address: m['address'] as String?,
+      host: m['host'] as String?,
       message: m['message'] as String?,
     );
   }
@@ -90,11 +128,12 @@ class KcastNative {
   static const EventChannel _events =
       EventChannel('com.kainuwa.cast/capture_events');
 
-  static Stream<CaptureEvent> events() {
-    return _events.receiveBroadcastStream().map(
-          (dynamic e) => CaptureEvent.fromMap(e as Map<dynamic, dynamic>),
-        );
-  }
+  // One shared stream: every screen listens to the same native subscription.
+  static final Stream<CaptureEvent> _sharedEvents = _events
+      .receiveBroadcastStream()
+      .map((dynamic e) => CaptureEvent.fromMap(e as Map<dynamic, dynamic>));
+
+  static Stream<CaptureEvent> events() => _sharedEvents;
 
   /// Android 13+ asks for notification permission. Returns true if allowed.
   static Future<bool> requestNotificationPermission() async {
@@ -125,6 +164,15 @@ class KcastNative {
     }
   }
 
+  static Future<String> deviceName() async {
+    try {
+      return await _methods.invokeMethod<String>('deviceName') ??
+          'Android device';
+    } on PlatformException {
+      return 'Android device';
+    }
+  }
+
   /// Shows the Android capture prompt and starts broadcasting.
   /// Returns null on success, otherwise a message to show the user.
   static Future<String?> startCapture({
@@ -132,6 +180,7 @@ class KcastNative {
     required int fps,
     required int maxViewers,
     String? pin,
+    bool requireApproval = true,
   }) async {
     try {
       final launched = await _methods.invokeMethod<bool>('startCapture', {
@@ -139,6 +188,7 @@ class KcastNative {
             'fps': fps,
             'maxViewers': maxViewers,
             'pin': pin,
+            'requireApproval': requireApproval,
           }) ??
           false;
       if (!launched) {
@@ -172,16 +222,53 @@ class KcastNative {
     }
   }
 
+  // ---- Broadcaster: viewer management ----
+
+  static Future<void> approveViewer(int id) => _simple('approveViewer', {'id': id});
+
+  static Future<void> rejectViewer(int id) => _simple('rejectViewer', {'id': id});
+
+  static Future<void> removeViewer(int id) => _simple('removeViewer', {'id': id});
+
+  static Future<void> setAdmission(bool open) =>
+      _simple('setAdmission', {'open': open});
+
+  static Future<List<ViewerInfo>> listViewers() async {
+    try {
+      final list = await _methods.invokeListMethod<dynamic>('listViewers');
+      return (list ?? <dynamic>[])
+          .map((dynamic e) => ViewerInfo.fromMap(e as Map<dynamic, dynamic>))
+          .toList();
+    } on PlatformException {
+      return <ViewerInfo>[];
+    }
+  }
+
+  static Future<void> _simple(String method, Map<String, Object?> args) async {
+    try {
+      await _methods.invokeMethod<bool>(method, args);
+    } on PlatformException {
+      // Not broadcasting.
+    }
+  }
+
+  // ---- Viewer: discovery and connection ----
+
+  static Future<void> startDiscovery() => _simple('startDiscovery', {});
+
+  static Future<void> stopDiscovery() => _simple('stopDiscovery', {});
+
   /// Connects to a broadcaster and returns a texture to show with [Texture].
   static Future<ViewerConnection> connectViewer({
     required String host,
     required int port,
     String pin = '',
+    String name = 'Android device',
   }) async {
     try {
       final m = await _methods.invokeMethod<Map<dynamic, dynamic>>(
         'connectViewer',
-        {'host': host, 'port': port, 'pin': pin},
+        {'host': host, 'port': port, 'pin': pin, 'name': name},
       );
       if (m == null) {
         return const ViewerConnection(error: 'No answer from the phone engine.');
@@ -198,11 +285,5 @@ class KcastNative {
     }
   }
 
-  static Future<void> disconnectViewer() async {
-    try {
-      await _methods.invokeMethod<bool>('disconnectViewer');
-    } on PlatformException {
-      // Not connected.
-    }
-  }
+  static Future<void> disconnectViewer() => _simple('disconnectViewer', {});
 }
