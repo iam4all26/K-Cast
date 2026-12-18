@@ -84,6 +84,10 @@ class CaptureService : Service() {
     private var announcer: ServiceAnnouncer? = null
     private var statsRunnable: Runnable? = null
     private val frames = AtomicInteger(0)
+    private var curBitrate = 0
+    private var curFps = 30
+    private var curLongSide = 1280
+    private var rotationRunnable: Runnable? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -187,6 +191,10 @@ class CaptureService : Service() {
             }
         }
 
+        curBitrate = bitrate
+        curFps = fps
+        curLongSide = longSide
+
         try {
             val manager =
                 getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -247,22 +255,9 @@ class CaptureService : Service() {
             ann.register("K-Cast ${Build.MODEL}", port, pin != null)
             announcer = ann
 
-            val enc = VideoEncoder(width, height, bitrate, fps, object : VideoEncoder.Listener {
-                override fun onConfig(data: ByteArray) {
-                    srv.onConfig(data)
-                }
-
-                override fun onFrame(data: ByteArray, keyFrame: Boolean, ptsUs: Long) {
-                    frames.incrementAndGet()
-                    srv.onFrame(data, keyFrame, ptsUs)
-                }
-
-                override fun onError(message: String) {
-                    mainHandler.post { fail(message) }
-                }
-            })
-            val surface = enc.start()
+            val enc = buildEncoder(width, height)
             encoder = enc
+            val surface = enc.start()
             inputSurface = surface
 
             val dpi = resources.displayMetrics.densityDpi
@@ -306,8 +301,79 @@ class CaptureService : Service() {
             }
             statsRunnable = ticker
             mainHandler.postDelayed(ticker, 1000)
+
+            val rotation = object : Runnable {
+                override fun run() {
+                    if (!running) return
+                    checkRotation()
+                    mainHandler.postDelayed(this, 500)
+                }
+            }
+            rotationRunnable = rotation
+            mainHandler.postDelayed(rotation, 500)
         } catch (e: Exception) {
             fail("Broadcast failed to start: ${e.message}")
+        }
+    }
+
+    /**
+     * Encoder whose output is only forwarded while it is the current encoder, so
+     * late frames from an old encoder never reach viewers after a rotation.
+     */
+    private fun buildEncoder(w: Int, h: Int): VideoEncoder {
+        val holder = arrayOfNulls<VideoEncoder>(1)
+        val enc = VideoEncoder(w, h, curBitrate, curFps, object : VideoEncoder.Listener {
+            override fun onConfig(data: ByteArray) {
+                if (encoder === holder[0]) server?.onConfig(data)
+            }
+
+            override fun onFrame(data: ByteArray, keyFrame: Boolean, ptsUs: Long) {
+                if (encoder !== holder[0]) return
+                frames.incrementAndGet()
+                server?.onFrame(data, keyFrame, ptsUs)
+            }
+
+            override fun onError(message: String) {
+                if (encoder === holder[0]) mainHandler.post { fail(message) }
+            }
+        })
+        holder[0] = enc
+        return enc
+    }
+
+    /** When the broadcaster rotates the phone, resize the capture and tell every viewer. */
+    private fun checkRotation() {
+        val vd = virtualDisplay ?: return
+        val size = captureSize(curLongSide)
+        if (size.first == width && size.second == height) return
+        val oldEncoder = encoder
+        val oldSurface = inputSurface
+        try {
+            width = size.first
+            height = size.second
+            // Viewers hear about the new size before any frame of the new encoder.
+            server?.onResize(width, height)
+            val enc = buildEncoder(width, height)
+            encoder = enc
+            val surface = enc.start()
+            inputSurface = surface
+            vd.resize(width, height, resources.displayMetrics.densityDpi)
+            vd.setSurface(surface)
+            try {
+                oldEncoder?.stop()
+            } catch (e: Exception) {
+                // Ignore.
+            }
+            try {
+                oldSurface?.release()
+            } catch (e: Exception) {
+                // Ignore.
+            }
+            CaptureEvents.emit(
+                mapOf("event" to "resized", "width" to width, "height" to height)
+            )
+        } catch (e: Exception) {
+            fail("Could not adjust the broadcast after rotating: ${e.message}")
         }
     }
 
@@ -339,6 +405,8 @@ class CaptureService : Service() {
 
         statsRunnable?.let { mainHandler.removeCallbacks(it) }
         statsRunnable = null
+        rotationRunnable?.let { mainHandler.removeCallbacks(it) }
+        rotationRunnable = null
 
         try {
             announcer?.unregister()

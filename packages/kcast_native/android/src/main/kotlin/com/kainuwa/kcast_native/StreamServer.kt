@@ -28,8 +28,8 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class StreamServer(
     private val port: Int,
-    private val width: Int,
-    private val height: Int,
+    width: Int,
+    height: Int,
     private val pin: String?,
     private val maxViewers: Int,
     private val requireApproval: Boolean,
@@ -38,6 +38,12 @@ class StreamServer(
     private val onRequest: (id: Int, name: String, address: String) -> Unit,
     private val onRequestEnd: (id: Int) -> Unit
 ) {
+    @Volatile
+    private var width: Int = width
+
+    @Volatile
+    private var height: Int = height
+
     @Volatile
     var boundPort: Int = 0
 
@@ -219,6 +225,14 @@ class StreamServer(
         }
     }
 
+    /** Broadcaster rotated: tell every viewer the new size and wait for a fresh key frame. */
+    fun onResize(w: Int, h: Int) {
+        width = w
+        height = h
+        config = null
+        for (c in clients) c.resize(w, h)
+    }
+
     fun onConfig(data: ByteArray) {
         config = data
         for (c in clients) c.offerConfig(data)
@@ -273,6 +287,13 @@ class StreamServer(
             if (cfg != null) queue.offer(Packet(0, 0L, cfg))
             Thread({ writeLoop() }, "kcast-writer").start()
             onNeedKeyFrame()
+        }
+
+        fun resize(w: Int, h: Int) {
+            if (dead) return
+            queue.clear()
+            needsKey = true
+            queue.offer(Packet(3, 0L, "$w $h".toByteArray()))
         }
 
         fun offerConfig(cfg: ByteArray) {

@@ -340,13 +340,24 @@ class KcastNativePlugin :
         }
         disconnectViewer()
 
-        val session = ViewerSession(host, port, pin, deviceName) { message ->
+        val session = ViewerSession(host, port, pin, deviceName, { message ->
             mainHandler.post {
                 viewer = null
                 releaseTexture()
                 CaptureEvents.emit(mapOf("event" to "viewer_closed", "message" to message))
             }
-        }
+        }, { w, h ->
+            mainHandler.post {
+                try {
+                    textureEntry?.surfaceTexture()?.setDefaultBufferSize(w, h)
+                } catch (e: Exception) {
+                    // Texture already released.
+                }
+                CaptureEvents.emit(
+                    mapOf("event" to "viewer_size", "width" to w, "height" to h)
+                )
+            }
+        })
         Thread({
             val error = session.connect()
             mainHandler.post {

@@ -28,6 +28,10 @@ class ViewingScreen extends StatefulWidget {
 
 enum _Orient { auto, landscape, portrait }
 
+/// fit = whole picture with bars, fill = covers the screen (crops edges),
+/// stretch = covers the screen exactly (slightly distorted).
+enum _Mode { fit, fill, stretch }
+
 class _ViewingScreenState extends State<ViewingScreen> {
   StreamSubscription<CaptureEvent>? _sub;
   int? _textureId;
@@ -37,7 +41,7 @@ class _ViewingScreenState extends State<ViewingScreen> {
   bool _failed = false;
 
   bool _immersive = false; // controls and system bars hidden
-  bool _fill = false; // true = cover the whole screen (crops edges)
+  _Mode _mode = _Mode.fit;
   _Orient _orient = _Orient.auto;
 
   @override
@@ -96,6 +100,14 @@ class _ViewingScreenState extends State<ViewingScreen> {
 
   void _onEvent(CaptureEvent e) {
     if (!mounted) return;
+    if (e.type == 'viewer_size' && e.width > 0 && e.height > 0) {
+      // The broadcaster rotated their phone.
+      setState(() {
+        _w = e.width;
+        _h = e.height;
+      });
+      return;
+    }
     if (e.type == 'viewer_closed') {
       final messenger = ScaffoldMessenger.of(context);
       final text = e.message ?? 'Disconnected.';
@@ -105,7 +117,11 @@ class _ViewingScreenState extends State<ViewingScreen> {
   }
 
   void _setImmersive(bool on) {
-    setState(() => _immersive = on);
+    setState(() {
+      _immersive = on;
+      // Full screen should not leave black sides, so cover the screen by default.
+      if (on && _mode == _Mode.fit) _mode = _Mode.fill;
+    });
     SystemChrome.setEnabledSystemUIMode(
       on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
     );
@@ -138,7 +154,10 @@ class _ViewingScreenState extends State<ViewingScreen> {
 
   Widget _video() {
     final id = _textureId!;
-    if (_fill) {
+    if (_mode == _Mode.stretch) {
+      return SizedBox.expand(child: Texture(textureId: id));
+    }
+    if (_mode == _Mode.fill) {
       return ClipRect(
         child: SizedBox.expand(
           child: FittedBox(
@@ -221,12 +240,22 @@ class _ViewingScreenState extends State<ViewingScreen> {
               ),
             ),
             IconButton(
-              tooltip: _fill ? 'Fit to screen' : 'Fill screen',
+              tooltip: switch (_mode) {
+                _Mode.fit => 'Fit: whole picture',
+                _Mode.fill => 'Fill: crop edges',
+                _Mode.stretch => 'Stretch: fill exactly',
+              },
               icon: Icon(
-                _fill ? Icons.fit_screen : Icons.crop_free,
+                switch (_mode) {
+                  _Mode.fit => Icons.fit_screen,
+                  _Mode.fill => Icons.crop,
+                  _Mode.stretch => Icons.open_in_full,
+                },
                 color: Colors.white,
               ),
-              onPressed: () => setState(() => _fill = !_fill),
+              onPressed: () => setState(() {
+                _mode = _Mode.values[(_mode.index + 1) % _Mode.values.length];
+              }),
             ),
             IconButton(
               tooltip: 'Rotate',

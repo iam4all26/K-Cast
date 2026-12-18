@@ -19,7 +19,8 @@ class ViewerSession(
     private val port: Int,
     private val pin: String,
     private val name: String,
-    private val onClosed: (String?) -> Unit
+    private val onClosed: (String?) -> Unit,
+    private val onResize: (Int, Int) -> Unit = { _, _ -> }
 ) {
     var width = 0
         private set
@@ -29,7 +30,9 @@ class ViewerSession(
     private var socket: Socket? = null
     private var input: DataInputStream? = null
     private var codec: MediaCodec? = null
-    private val freeInputs = LinkedBlockingQueue<Int>()
+    @Volatile
+    private var freeInputs = LinkedBlockingQueue<Int>()
+    private var outSurface: Surface? = null
 
     @Volatile
     private var closed = false
@@ -81,14 +84,22 @@ class ViewerSession(
 
     /** Starts decoding into [surface]. Call after a successful [connect]. */
     fun start(surface: Surface) {
+        outSurface = surface
+        codec = createDecoder(surface)
+        Thread({ readLoop() }, "kcast-viewer-read").start()
+    }
+
+    private fun createDecoder(surface: Surface): MediaCodec {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         if (Build.VERSION.SDK_INT >= 30) {
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
+        val inputs = LinkedBlockingQueue<Int>()
+        freeInputs = inputs
         val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         c.setCallback(object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-                freeInputs.offer(index)
+                inputs.offer(index)
             }
 
             override fun onOutputBufferAvailable(
@@ -108,13 +119,35 @@ class ViewerSession(
             }
 
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                // Size is known from the handshake.
+                // Size is known from the handshake and resize packets.
             }
         })
         c.configure(format, surface, null, 0)
         c.start()
-        codec = c
-        Thread({ readLoop() }, "kcast-viewer-read").start()
+        return c
+    }
+
+    /** The broadcaster rotated: rebuild the decoder at the new size. */
+    private fun resizeDecoder(w: Int, h: Int) {
+        val surface = outSurface ?: return
+        val old = codec
+        codec = null
+        if (old != null) {
+            try {
+                old.stop()
+            } catch (e: Exception) {
+                // Ignore.
+            }
+            try {
+                old.release()
+            } catch (e: Exception) {
+                // Ignore.
+            }
+        }
+        width = w
+        height = h
+        codec = createDecoder(surface)
+        onResize(w, h)
     }
 
     private fun readLoop() {
@@ -130,6 +163,14 @@ class ViewerSession(
                 if (len < 0 || len > 4_000_000) throw IOException("Bad frame size")
                 val payload = ByteArray(len)
                 ins.readFully(payload)
+
+                if (type == 3) {
+                    val parts = String(payload).split(" ")
+                    if (parts.size == 2) {
+                        resizeDecoder(parts[0].toInt(), parts[1].toInt())
+                    }
+                    continue
+                }
 
                 val index = freeInputs.poll(1000, TimeUnit.MILLISECONDS) ?: continue
                 val c = codec ?: break
