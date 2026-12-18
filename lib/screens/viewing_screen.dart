@@ -39,6 +39,8 @@ class _ViewingScreenState extends State<ViewingScreen> {
   int _h = 0;
   String _message = 'Connecting...';
   bool _failed = false;
+  String _debug = '';
+  int _shown = -1; // pictures the decoder has shown so far
 
   bool _immersive = false; // controls and system bars hidden
   _Mode _mode = _Mode.fit;
@@ -100,6 +102,13 @@ class _ViewingScreenState extends State<ViewingScreen> {
 
   void _onEvent(CaptureEvent e) {
     if (!mounted) return;
+    if (e.type == 'viewer_debug') {
+      setState(() {
+        _debug = e.message ?? '';
+        _shown = e.width;
+      });
+      return;
+    }
     if (e.type == 'viewer_size' && e.width > 0 && e.height > 0) {
       // The broadcaster rotated their phone.
       setState(() {
@@ -323,6 +332,15 @@ class _ViewingScreenState extends State<ViewingScreen> {
           children: [
             _topBar(connected),
             Expanded(child: connected ? _video() : _status()),
+            if (connected && _shown == 0 && _debug.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                child: Text(
+                  'No picture yet. Trying other video decoders...\n$_debug',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                ),
+              ),
             _disconnectButton(),
           ],
         ),

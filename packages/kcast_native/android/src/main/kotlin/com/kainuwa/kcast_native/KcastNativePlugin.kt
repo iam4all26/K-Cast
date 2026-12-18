@@ -421,6 +421,12 @@ class KcastNativePlugin :
                     mapOf("event" to "viewer_size", "width" to w, "height" to h)
                 )
             }
+        }, { text, shown ->
+            mainHandler.post {
+                CaptureEvents.emit(
+                    mapOf("event" to "viewer_debug", "message" to text, "width" to shown)
+                )
+            }
         })
         Thread({
             val error = session.connect()

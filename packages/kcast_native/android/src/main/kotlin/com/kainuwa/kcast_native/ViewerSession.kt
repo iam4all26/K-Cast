@@ -26,7 +26,9 @@ class ViewerSession(
     private val pin: String,
     private val name: String,
     private val onClosed: (String?) -> Unit,
-    private val onResize: (Int, Int) -> Unit = { _, _ -> }
+    private val onResize: (Int, Int) -> Unit = { _, _ -> },
+    /** Once a second: a short status line and how many pictures were shown so far. */
+    private val onStats: (String, Int) -> Unit = { _, _ -> }
 ) {
     var width = 0
         private set
@@ -51,6 +53,26 @@ class ViewerSession(
 
     @Volatile
     private var closed = false
+
+    // Which decoder is running and whether it really produces pictures.
+    @Volatile
+    private var decoderName = ""
+    private val inCount = java.util.concurrent.atomic.AtomicLong(0)
+    private val outCount = java.util.concurrent.atomic.AtomicLong(0)
+
+    @Volatile
+    private var decoderStarted = 0L
+    private val badDecoders = HashSet<String>()
+    private val swapLock = Any()
+
+    @Volatile
+    private var savedConfig: ByteArray? = null
+
+    @Volatile
+    private var forceKeyRequest = false
+
+    @Volatile
+    private var udpActive = false
 
     private fun explain(line: String): String = when (line) {
         "ERR pin" -> "Wrong PIN."
@@ -162,6 +184,7 @@ class ViewerSession(
         outSurface = surface
         codec = createDecoder(surface)
         Thread({ readLoop() }, "kcast-viewer-read").start()
+        Thread({ watchdog() }, "kcast-viewer-watch").start()
         val token = udpToken
         if (token != null) {
             Thread({ udpLoop(token) }, "kcast-viewer-udp").start()
@@ -206,6 +229,10 @@ class ViewerSession(
         var lastFeedback = 0L
         var lastKeyAsk = 0L
         while (!closed) {
+            if (forceKeyRequest) {
+                forceKeyRequest = false
+                rx.forceNeedKey()
+            }
             var now: Long
             try {
                 packet.length = buf.size
@@ -213,6 +240,7 @@ class ViewerSession(
                 now = System.currentTimeMillis()
                 lastRx = now
                 active = true
+                udpActive = true
                 rx.accept(buf, packet.length, now)
             } catch (e: SocketTimeoutException) {
                 now = System.currentTimeMillis()
@@ -287,6 +315,7 @@ class ViewerSession(
                 val frame = ByteArray(bb.remaining())
                 bb.get(frame)
                 if (w > 0 && h > 0 && (w != width || h != height)) resizeDecoder(w, h)
+                if (cfg.isNotEmpty()) savedConfig = cfg
                 if (cfg.isNotEmpty() && !cfg.contentEquals(lastConfig)) {
                     if (!queueInput(cfg, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)) {
                         rx.forceNeedKey()
@@ -315,6 +344,7 @@ class ViewerSession(
         buffer.clear()
         buffer.put(data)
         c.queueInputBuffer(index, 0, data.size, pts, flags)
+        if ((flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) inCount.incrementAndGet()
         return true
     }
 
@@ -343,7 +373,12 @@ class ViewerSession(
     }
 
     private fun createDecoder(surface: Surface): MediaCodec {
-        val names = decoderNames()
+        val names = decoderNames().filter { it !in badDecoders }
+        if (names.isEmpty() && badDecoders.isNotEmpty()) {
+            throw IllegalStateException(
+                "none of this device's video decoders could show the picture (${badDecoders.joinToString()})"
+            )
+        }
         val tries = ArrayList<String?>()
         tries.addAll(names)
         if (tries.isEmpty()) tries.add(null) // null = let Android choose
@@ -381,6 +416,7 @@ class ViewerSession(
                         ) {
                             try {
                                 codec.releaseOutputBuffer(index, true)
+                                outCount.incrementAndGet()
                             } catch (e: Exception) {
                                 // Decoder was stopped.
                             }
@@ -398,6 +434,10 @@ class ViewerSession(
                     c.start()
                     freeInputs = inputs
                     lastConfig = null
+                    decoderName = name ?: "default"
+                    inCount.set(0)
+                    outCount.set(0)
+                    decoderStarted = System.currentTimeMillis()
                     return c
                 } catch (e: Exception) {
                     failures.append(name ?: "default")
@@ -437,7 +477,9 @@ class ViewerSession(
         }
         width = w
         height = h
-        codec = createDecoder(surface)
+        synchronized(swapLock) {
+            codec = createDecoder(surface)
+        }
         onResize(w, h)
     }
 
@@ -460,7 +502,7 @@ class ViewerSession(
                 }
 
                 val index = freeInputs.poll(1000, TimeUnit.MILLISECONDS) ?: continue
-                val c = codec ?: break
+                val c = codec ?: continue
                 val buffer = c.getInputBuffer(index) ?: continue
                 buffer.clear()
                 if (payload.size > buffer.capacity()) {
@@ -473,13 +515,75 @@ class ViewerSession(
                     1 -> MediaCodec.BUFFER_FLAG_KEY_FRAME
                     else -> 0
                 }
-                c.queueInputBuffer(index, 0, payload.size, pts, flags)
+                try {
+                    c.queueInputBuffer(index, 0, payload.size, pts, flags)
+                    if (type == 0) savedConfig = payload else inCount.incrementAndGet()
+                } catch (e: IllegalStateException) {
+                    // The decoder was just replaced; the next frame goes to the new one.
+                }
             }
         } catch (e: java.security.GeneralSecurityException) {
             finish("The stream was altered or corrupted, so it was stopped.")
         } catch (e: Exception) {
             finish("The broadcast ended or the connection was lost.")
         }
+    }
+
+    /**
+     * Some projectors accept a decoder but never show a picture. If frames go in and
+     * nothing comes out, move on to the next decoder (software last).
+     */
+    private fun watchdog() {
+        var lastStat = 0L
+        while (!closed) {
+            try {
+                Thread.sleep(500)
+            } catch (e: InterruptedException) {
+                return
+            }
+            val now = System.currentTimeMillis()
+            val out = outCount.get()
+            val inn = inCount.get()
+            if (out == 0L && inn >= 15 && now - decoderStarted > 2500) {
+                if (!switchDecoder()) return
+            }
+            if (now - lastStat >= 1000) {
+                lastStat = now
+                val transport = if (udpActive) "UDP" else "TCP"
+                onStats("$decoderName | $transport | in $inn | shown $out", out.toInt())
+            }
+        }
+    }
+
+    private fun switchDecoder(): Boolean {
+        val surface = outSurface ?: return false
+        synchronized(swapLock) {
+            if (closed) return false
+            badDecoders.add(decoderName)
+            val old = codec
+            codec = null
+            if (old != null) {
+                try {
+                    old.stop()
+                } catch (e: Exception) {
+                    // Ignore.
+                }
+                try {
+                    old.release()
+                } catch (e: Exception) {
+                    // Ignore.
+                }
+            }
+            try {
+                codec = createDecoder(surface)
+            } catch (e: Exception) {
+                finish("The video could not be shown on this device: ${e.message}")
+                return false
+            }
+            savedConfig?.let { queueInput(it, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG) }
+            forceKeyRequest = true
+        }
+        return true
     }
 
     private fun finish(message: String?) {
