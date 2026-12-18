@@ -77,18 +77,20 @@ class _ViewingScreenState extends State<ViewingScreen> {
       if (error == null || !error.startsWith('Could not connect')) break;
     }
     if (!mounted) return;
-    if (r == null || r.error != null || r.textureId == null) {
+    final result = r;
+    final texture = result?.textureId;
+    if (result == null || result.error != null || texture == null) {
       setState(() {
         _failed = true;
-        _message = r?.error ?? 'Could not connect.';
+        _message = result?.error ?? 'Could not connect.';
       });
       return;
     }
     KcastNative.keepScreenOn(true);
     setState(() {
-      _textureId = r!.textureId;
-      _w = r.width;
-      _h = r.height;
+      _textureId = texture;
+      _w = result.width;
+      _h = result.height;
     });
   }
 
