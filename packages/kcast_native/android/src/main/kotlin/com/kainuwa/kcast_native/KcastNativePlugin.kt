@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -156,6 +157,38 @@ class KcastNativePlugin :
                 result.success(true)
             }
             "renewPin" -> result.success(CaptureService.instance?.renewPin())
+            "appVersion" -> {
+                val ctx = appContext
+                if (ctx == null) {
+                    result.success(null)
+                } else {
+                    try {
+                        val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+                        result.success(
+                            mapOf(
+                                "name" to (info.versionName ?: ""),
+                                "code" to buildNumber(info)
+                            )
+                        )
+                    } catch (e: Exception) {
+                        result.success(null)
+                    }
+                }
+            }
+            "openUrl" -> {
+                val url = call.argument<String>("url")
+                val act = activityBinding?.activity
+                if (url != null && url.startsWith("https://") && act != null) {
+                    try {
+                        act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.success(false)
+                    }
+                } else {
+                    result.success(false)
+                }
+            }
             "getPref" -> {
                 val key = call.argument<String>("key")
                 val prefs = appContext?.getSharedPreferences("kcast_prefs", Context.MODE_PRIVATE)
@@ -215,6 +248,11 @@ class KcastNativePlugin :
             }
             else -> result.notImplemented()
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun buildNumber(info: android.content.pm.PackageInfo): Long {
+        return if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
     }
 
     private fun startDiscovery() {

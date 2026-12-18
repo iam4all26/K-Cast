@@ -23,3 +23,4 @@ flutter:
   assets:
     - assets/icon/app_icon.png
     - assets/images/home_hero.jpg
+    - assets/config/update_url.txt

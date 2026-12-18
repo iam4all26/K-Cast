@@ -206,6 +206,25 @@ class KcastNative {
     return _methods.invokeMethod<String>('renewPin');
   }
 
+  /// This app's build number (the number after + in the pubspec version). 0 if unknown.
+  static Future<int> appBuild() async {
+    try {
+      final m = await _methods.invokeMethod<Map<dynamic, dynamic>>('appVersion');
+      return (m?['code'] as num?)?.toInt() ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Opens a web address (https only) in the browser.
+  static Future<bool> openUrl(String url) async {
+    try {
+      return await _methods.invokeMethod<bool>('openUrl', {'url': url}) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Small saved settings (for example the theme choice). Null if nothing is saved.
   static Future<String?> getPref(String key) async {
     try {

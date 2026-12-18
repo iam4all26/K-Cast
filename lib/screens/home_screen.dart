@@ -3,11 +3,42 @@ import 'package:flutter/services.dart';
 
 import '../theme/app_theme.dart';
 import '../widgets/appearance_sheet.dart';
+import '../services/update_checker.dart';
 import 'cast_screen.dart';
 import 'receive_screen.dart';
 
-class HomeScreen extends StatelessWidget {
+class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _checkUpdate());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _checkUpdate();
+  }
+
+  void _checkUpdate() {
+    if (!mounted) return;
+    // Only ask on the Home screen, never in the middle of a broadcast or a cast.
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    UpdateChecker.run(context);
+  }
 
   @override
   Widget build(BuildContext context) {

@@ -1,0 +1,8 @@
+{
+  "latest_build": 2,
+  "latest_version": "1.0.1",
+  "min_build": 1,
+  "download_url": "https://example.com/K-Cast.apk",
+  "message": "A new version of K-Cast is ready with improvements.",
+  "force_message": "This version of K-Cast is no longer supported. Please update to continue."
+}

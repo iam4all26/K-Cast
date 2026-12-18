@@ -1,0 +1,3 @@
+# Web address of your update file (update.json). Must start with https://
+# Leave this empty to switch update checks off.
+# See docs/update_json_example.json for what the file contains.
