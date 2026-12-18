@@ -183,3 +183,53 @@ class PreviewNote extends StatelessWidget {
     );
   }
 }
+
+
+/// A tappable card that also works with a remote or keyboard: it can take focus,
+/// shows an outline while focused, and Select/Enter activates it.
+class FocusTap extends StatefulWidget {
+  const FocusTap({
+    super.key,
+    required this.onTap,
+    required this.child,
+    this.radius = 20,
+  });
+
+  final VoidCallback onTap;
+  final Widget child;
+  final double radius;
+
+  @override
+  State<FocusTap> createState() => _FocusTapState();
+}
+
+class _FocusTapState extends State<FocusTap> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return FocusableActionDetector(
+      onShowFocusHighlight: (v) => setState(() => _focused = v),
+      actions: <Type, Action<Intent>>{
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) {
+            widget.onTap();
+            return null;
+          },
+        ),
+      },
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: Container(
+          foregroundDecoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(widget.radius),
+            border: _focused
+                ? Border.all(color: AppColors.purpleDark, width: 3)
+                : null,
+          ),
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}

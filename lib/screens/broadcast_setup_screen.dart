@@ -1,7 +1,4 @@
-import 'dart:math';
-
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../models/broadcast_config.dart';
 import '../models/connection_mode.dart';
@@ -24,14 +21,6 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
   int _maxViewers = 10;
   bool _usePin = true;
   bool _approve = true;
-  late final String _pin;
-
-  @override
-  void initState() {
-    super.initState();
-    _pin = (100000 + Random.secure().nextInt(900000)).toString();
-  }
-
   Future<void> _pick<T>(
     String title,
     List<T> options,
@@ -153,28 +142,14 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
                   ],
                 ),
                 if (_usePin)
-                  Row(
-                    children: [
-                      Text(
-                        _pin,
-                        style: const TextStyle(
-                          color: AppColors.ink,
-                          fontSize: 24,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 4,
-                        ),
-                      ),
-                      const Spacer(),
-                      IconButton(
-                        icon: const Icon(Icons.copy, color: AppColors.muted),
-                        onPressed: () {
-                          Clipboard.setData(ClipboardData(text: _pin));
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('PIN copied')),
-                          );
-                        },
-                      ),
-                    ],
+                  const Padding(
+                    padding: EdgeInsets.only(top: 6),
+                    child: Text(
+                      'A new 6-digit PIN is made for every broadcast and '
+                      'changes every 10 minutes. It is shown on the next '
+                      'screens and inside the QR code.',
+                      style: TextStyle(color: AppColors.muted, fontSize: 13),
+                    ),
                   ),
               ],
             ),
@@ -221,7 +196,7 @@ class _BroadcastSetupScreenState extends State<BroadcastSetupScreen> {
                 quality: _quality,
                 fps: _fps,
                 maxViewers: _maxViewers,
-                pin: _usePin ? _pin : null,
+                usePin: _usePin,
                 requireApproval: _approve,
               );
               Navigator.of(context).push(
@@ -252,7 +227,7 @@ class _SettingRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    return FocusTap(
       onTap: onTap,
       child: SheetCard(
         child: Row(

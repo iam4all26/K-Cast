@@ -37,7 +37,8 @@ class CaptureService : Service() {
         const val EXTRA_QUALITY = "quality"
         const val EXTRA_FPS = "fps"
         const val EXTRA_MAX_VIEWERS = "max_viewers"
-        const val EXTRA_PIN = "pin"
+        const val EXTRA_USE_PIN = "use_pin"
+        private const val PIN_LIFETIME_MS = 10 * 60 * 1000L
         const val EXTRA_REQUIRE_APPROVAL = "require_approval"
         const val EXTRA_REQUEST_ID = "request_id"
         const val EXTRA_APPROVE = "approve"
@@ -68,6 +69,9 @@ class CaptureService : Service() {
         var admissionOpen = true
 
         @Volatile
+        var pin: String? = null
+
+        @Volatile
         var lastError: String? = null
 
         @Volatile
@@ -88,6 +92,7 @@ class CaptureService : Service() {
     private var curFps = 30
     private var curLongSide = 1280
     private var rotationRunnable: Runnable? = null
+    private var pinRunnable: Runnable? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -172,7 +177,9 @@ class CaptureService : Service() {
         val quality = intent.getStringExtra(EXTRA_QUALITY) ?: "720p"
         val fps = intent.getIntExtra(EXTRA_FPS, 30)
         val maxViewers = intent.getIntExtra(EXTRA_MAX_VIEWERS, 10)
-        val pin = intent.getStringExtra(EXTRA_PIN)
+        val usePin = intent.getBooleanExtra(EXTRA_USE_PIN, true)
+        val startPin: String? = if (usePin) newPin() else null
+        pin = startPin
         val requireApproval = intent.getBooleanExtra(EXTRA_REQUIRE_APPROVAL, true)
         val longSide: Int
         val bitrate: Int
@@ -223,7 +230,7 @@ class CaptureService : Service() {
                 STREAM_PORT,
                 width,
                 height,
-                pin,
+                startPin,
                 maxViewers,
                 requireApproval,
                 {
@@ -252,7 +259,7 @@ class CaptureService : Service() {
             port = srv.boundPort
 
             val ann = ServiceAnnouncer(applicationContext)
-            ann.register("K-Cast ${Build.MODEL}", port, pin != null)
+            ann.register("K-Cast ${Build.MODEL}", port, usePin)
             announcer = ann
 
             val enc = buildEncoder(width, height)
@@ -278,7 +285,12 @@ class CaptureService : Service() {
             viewers = 0
             frames.set(0)
             CaptureEvents.emit(
-                mapOf("event" to "started", "width" to width, "height" to height)
+                mapOf(
+                    "event" to "started",
+                    "width" to width,
+                    "height" to height,
+                    "pin" to (startPin ?: "")
+                )
             )
 
             val ticker = object : Runnable {
@@ -311,6 +323,22 @@ class CaptureService : Service() {
             }
             rotationRunnable = rotation
             mainHandler.postDelayed(rotation, 500)
+
+            if (usePin) {
+                // Pairing PINs expire: a fresh one every ten minutes.
+                val renew = object : Runnable {
+                    override fun run() {
+                        if (!running) return
+                        val fresh = newPin()
+                        pin = fresh
+                        server?.setPin(fresh)
+                        CaptureEvents.emit(mapOf("event" to "pin", "pin" to fresh))
+                        mainHandler.postDelayed(this, PIN_LIFETIME_MS)
+                    }
+                }
+                pinRunnable = renew
+                mainHandler.postDelayed(renew, PIN_LIFETIME_MS)
+            }
         } catch (e: Exception) {
             fail("Broadcast failed to start: ${e.message}")
         }
@@ -377,6 +405,11 @@ class CaptureService : Service() {
         }
     }
 
+    private fun newPin(): String {
+        val n = java.security.SecureRandom().nextInt(900000) + 100000
+        return n.toString()
+    }
+
     /** Real display size scaled so the long side fits [maxLongSide]; both sides even. */
     private fun captureSize(maxLongSide: Int): Pair<Int, Int> {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -407,6 +440,9 @@ class CaptureService : Service() {
         statsRunnable = null
         rotationRunnable?.let { mainHandler.removeCallbacks(it) }
         rotationRunnable = null
+        pinRunnable?.let { mainHandler.removeCallbacks(it) }
+        pinRunnable = null
+        pin = null
 
         try {
             announcer?.unregister()

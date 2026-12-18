@@ -137,6 +137,7 @@ class KcastNativePlugin :
                     "viewers" to CaptureService.viewers,
                     "port" to CaptureService.port,
                     "admissionOpen" to CaptureService.admissionOpen,
+                    "pin" to (CaptureService.pin ?: ""),
                     "error" to CaptureService.lastError
                 )
             )
@@ -297,8 +298,7 @@ class KcastNativePlugin :
                     CaptureService.EXTRA_MAX_VIEWERS,
                     (args?.get("maxViewers") as? Number)?.toInt() ?: 10
                 )
-                val pin = args?.get("pin") as? String
-                if (pin != null) putExtra(CaptureService.EXTRA_PIN, pin)
+                putExtra(CaptureService.EXTRA_USE_PIN, (args?.get("usePin") as? Boolean) ?: true)
             }
             if (Build.VERSION.SDK_INT >= 26) {
                 context.startForegroundService(intent)

@@ -31,6 +31,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   int _kbps = 0;
   int _viewers = 0;
   int _port = 0;
+  String _pin = '';
   List<String> _addresses = const [];
   final Map<int, BuildContext> _dialogs = <int, BuildContext>{};
 
@@ -73,6 +74,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
       _h = s.height;
       _viewers = s.viewers;
       _port = s.port;
+      _pin = s.pin;
     });
   }
 
@@ -102,6 +104,10 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     if (e.type == 'stopped') {
       // Stopped from the notification or by Android.
       Navigator.of(context).popUntil((route) => route.isFirst);
+      return;
+    }
+    if (e.type == 'pin') {
+      setState(() => _pin = e.pin);
       return;
     }
     if (e.type == 'viewers') {
@@ -162,7 +168,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
         builder: (_) => QrPairingScreen(
           hosts: _addresses,
           port: _port == 0 ? KcastNative.defaultPort : _port,
-          pin: widget.config.pin,
+          pin: _pin,
         ),
       ),
     );
@@ -275,7 +281,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
           const SizedBox(height: 8),
           Text(
             '${cfg.mode.label}  •  ${cfg.quality}  •  ${cfg.fps} FPS'
-            '${cfg.pin != null ? '  •  PIN ${cfg.pin}' : ''}',
+            '${_pin.isNotEmpty ? '  •  PIN $_pin' : ''}',
             style: const TextStyle(color: AppColors.muted, fontSize: 13),
           ),
           const SizedBox(height: 12),

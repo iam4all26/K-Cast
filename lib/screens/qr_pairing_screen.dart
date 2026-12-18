@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:kcast_native/kcast_native.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../models/pairing.dart';
@@ -6,7 +9,7 @@ import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 
 /// Shows the QR code other phones scan to join this broadcast.
-class QrPairingScreen extends StatelessWidget {
+class QrPairingScreen extends StatefulWidget {
   const QrPairingScreen({
     super.key,
     required this.hosts,
@@ -19,10 +22,35 @@ class QrPairingScreen extends StatelessWidget {
   final String? pin;
 
   @override
+  State<QrPairingScreen> createState() => _QrPairingScreenState();
+}
+
+class _QrPairingScreenState extends State<QrPairingScreen> {
+  StreamSubscription<CaptureEvent>? _sub;
+  late String _pin = widget.pin ?? '';
+
+  @override
+  void initState() {
+    super.initState();
+    // The PIN changes every 10 minutes, so keep the code up to date.
+    _sub = KcastNative.events().listen((e) {
+      if (e.type == 'pin' && mounted) setState(() => _pin = e.pin);
+    });
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final hosts = widget.hosts;
+    final port = widget.port;
     final hasAddress = hosts.isNotEmpty;
     final data = hasAddress
-        ? PairingInfo(hosts: hosts, port: port, pin: pin ?? '').toUri()
+        ? PairingInfo(hosts: hosts, port: port, pin: _pin).toUri()
         : '';
     return GradientPage(
       title: 'Share Broadcast',
@@ -72,7 +100,7 @@ class QrPairingScreen extends StatelessWidget {
                 const Divider(height: 20),
                 _line('Port', '$port'),
                 const Divider(height: 20),
-                _line('PIN', pin ?? 'Not required'),
+                _line('PIN', _pin.isEmpty ? 'Not required' : _pin),
               ],
             ),
           ),

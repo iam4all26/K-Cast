@@ -112,7 +112,7 @@ class _ModeTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    return FocusTap(
       onTap: onTap,
       child: SheetCard(
         borderColor: selected ? AppColors.purple : AppColors.border,

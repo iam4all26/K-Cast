@@ -305,7 +305,18 @@ class _ViewingScreenState extends State<ViewingScreen> {
     final Widget body;
     if (hideControls) {
       // Only the cast, over the entire phone.
-      body = SizedBox.expand(child: _video());
+      body = Focus(
+        autofocus: true,
+        // With a remote or keyboard: any key brings the controls back.
+        onKeyEvent: (node, event) {
+          if (event is KeyDownEvent) {
+            _setImmersive(false);
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: SizedBox.expand(child: _video()),
+      );
     } else {
       body = SafeArea(
         child: Column(

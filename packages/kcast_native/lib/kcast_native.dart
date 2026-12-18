@@ -11,6 +11,7 @@ class CaptureStatus {
     this.viewers = 0,
     this.port = 0,
     this.admissionOpen = true,
+    this.pin = '',
     this.error,
   });
 
@@ -20,6 +21,7 @@ class CaptureStatus {
   final int viewers;
   final int port;
   final bool admissionOpen;
+  final String pin; // empty when no PIN is used
   final String? error;
 
   factory CaptureStatus.fromMap(Map<dynamic, dynamic> m) {
@@ -30,6 +32,7 @@ class CaptureStatus {
       viewers: (m['viewers'] as num?)?.toInt() ?? 0,
       port: (m['port'] as num?)?.toInt() ?? 0,
       admissionOpen: m['admissionOpen'] != false,
+      pin: (m['pin'] as String?) ?? '',
       error: m['error'] as String?,
     );
   }
@@ -69,6 +72,7 @@ class CaptureEvent {
     this.address,
     this.host,
     this.message,
+    this.pin = '',
   });
 
   final String type;
@@ -84,6 +88,7 @@ class CaptureEvent {
   final String? address;
   final String? host;
   final String? message;
+  final String pin;
 
   factory CaptureEvent.fromMap(Map<dynamic, dynamic> m) {
     return CaptureEvent(
@@ -100,6 +105,7 @@ class CaptureEvent {
       address: m['address'] as String?,
       host: m['host'] as String?,
       message: m['message'] as String?,
+      pin: (m['pin'] as String?) ?? '',
     );
   }
 }
@@ -182,7 +188,7 @@ class KcastNative {
     required String quality,
     required int fps,
     required int maxViewers,
-    String? pin,
+    bool usePin = true,
     bool requireApproval = true,
   }) async {
     try {
@@ -190,7 +196,7 @@ class KcastNative {
             'quality': quality,
             'fps': fps,
             'maxViewers': maxViewers,
-            'pin': pin,
+            'usePin': usePin,
             'requireApproval': requireApproval,
           }) ??
           false;

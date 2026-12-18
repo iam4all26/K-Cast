@@ -9,6 +9,7 @@ import java.io.DataInputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -30,12 +31,22 @@ class ViewerSession(
     private var socket: Socket? = null
     private var input: DataInputStream? = null
     private var codec: MediaCodec? = null
+    private var cipher: SessionCipher? = null
     @Volatile
     private var freeInputs = LinkedBlockingQueue<Int>()
     private var outSurface: Surface? = null
 
     @Volatile
     private var closed = false
+
+    private fun explain(line: String): String = when (line) {
+        "ERR pin" -> "Wrong PIN."
+        "ERR full" -> "This broadcast is full."
+        "ERR denied" -> "The broadcaster did not approve your request."
+        "ERR closed" -> "The broadcaster is not accepting new viewers right now."
+        "ERR locked" -> "Too many wrong PINs. Try again in a few minutes."
+        else -> "Unexpected reply from the broadcaster."
+    }
 
     /** Blocking. Returns null on success, otherwise a message for the user. */
     fun connect(): String? {
@@ -47,39 +58,85 @@ class ViewerSession(
             s.soTimeout = 40000
             socket = s
             val out = s.getOutputStream()
-            val safePin = if (pin.isEmpty()) "-" else pin
             val safeName = name.filter { !it.isISOControl() }.trim().take(40)
-            out.write("KCAST2 $safePin $safeName\n".toByteArray())
+            val srp = Srp.Client(pin.trim())
+            out.write("KCAST3 ${Srp.hex(Srp.pad(srp.publicA()))} $safeName\n".toByteArray())
             out.flush()
             val ins = DataInputStream(BufferedInputStream(s.getInputStream(), 65536))
             input = ins
-            val line = readLine(ins)
-            if (line.startsWith("OK ")) {
-                val parts = line.split(" ")
-                width = parts[1].toInt()
-                height = parts[2].toInt()
-            } else if (line == "ERR pin") {
+
+            val first = readLine(ins, 1024)
+            if (!first.startsWith("SRP ")) {
                 close()
-                return "Wrong PIN."
-            } else if (line == "ERR full") {
-                close()
-                return "This broadcast is full."
-            } else if (line == "ERR denied") {
-                close()
-                return "The broadcaster did not approve your request."
-            } else if (line == "ERR closed") {
-                close()
-                return "The broadcaster is not accepting new viewers right now."
-            } else {
+                return explain(first)
+            }
+            val parts = first.split(" ")
+            if (parts.size != 3) {
                 close()
                 return "Unexpected reply from the broadcaster."
             }
+            val proof = srp.process(Srp.unhex(parts[1]), BigInteger(1, Srp.unhex(parts[2])))
+            if (proof == null) {
+                close()
+                return "Could not verify the broadcaster."
+            }
+            out.write("M1 ${Srp.hex(proof)}\n".toByteArray())
+            out.flush()
+
+            val second = readLine(ins, 256)
+            if (!second.startsWith("M2 ")) {
+                close()
+                return explain(second)
+            }
+            if (!srp.verifyServer(Srp.unhex(second.substring(3)))) {
+                close()
+                return "Could not verify the broadcaster."
+            }
+            // From here on the broadcaster has proven it knows the PIN.
+            val third = readLine(ins, 64)
+            if (third != "OK") {
+                close()
+                return explain(third)
+            }
+            val key = srp.key()
+            if (key == null) {
+                close()
+                return "Could not verify the broadcaster."
+            }
+            val c = SessionCipher(key, "kcast s2c v1")
+            cipher = c
+
+            // First encrypted packet carries the picture size.
+            val first9 = readPacket(ins, c)
+            if (first9.type != 9) {
+                close()
+                return "Unexpected reply from the broadcaster."
+            }
+            val size = String(first9.data).split(" ")
+            width = size[0].toInt()
+            height = size[1].toInt()
             s.soTimeout = 0
             return null
         } catch (e: Exception) {
             close()
             return "Could not connect to $host:$port (${e.message})"
         }
+    }
+
+    private class Plain(val type: Int, val pts: Long, val data: ByteArray)
+
+    /** Reads and decrypts one packet. Throws if it was altered. */
+    private fun readPacket(ins: DataInputStream, c: SessionCipher): Plain {
+        val header = ByteArray(13)
+        ins.readFully(header)
+        val bb = ByteBuffer.wrap(header)
+        val type = bb.get().toInt()
+        val len = bb.getInt()
+        val pts = bb.getLong()
+        if (len < SessionCipher.TAG_BYTES || len > 4_000_000) throw IOException("Bad frame size")
+        val sealed = ByteArray(len)
+        ins.readFully(sealed)
+        return Plain(type, pts, c.open(type, pts, sealed))
     }
 
     /** Starts decoding into [surface]. Call after a successful [connect]. */
@@ -153,16 +210,12 @@ class ViewerSession(
     private fun readLoop() {
         val ins = input ?: return
         try {
-            val header = ByteArray(13)
+            val c0 = cipher ?: return
             while (!closed) {
-                ins.readFully(header)
-                val bb = ByteBuffer.wrap(header)
-                val type = bb.get().toInt()
-                val len = bb.getInt()
-                val pts = bb.getLong()
-                if (len < 0 || len > 4_000_000) throw IOException("Bad frame size")
-                val payload = ByteArray(len)
-                ins.readFully(payload)
+                val packet = readPacket(ins, c0)
+                val type = packet.type
+                val pts = packet.pts
+                val payload = packet.data
 
                 if (type == 3) {
                     val parts = String(payload).split(" ")
@@ -188,6 +241,8 @@ class ViewerSession(
                 }
                 c.queueInputBuffer(index, 0, payload.size, pts, flags)
             }
+        } catch (e: java.security.GeneralSecurityException) {
+            finish("The stream was altered or corrupted, so it was stopped.")
         } catch (e: Exception) {
             finish("The broadcast ended or the connection was lost.")
         }

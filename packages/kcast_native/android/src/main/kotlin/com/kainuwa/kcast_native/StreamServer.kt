@@ -5,9 +5,9 @@ import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.math.BigInteger
 import java.net.Socket
 import java.nio.ByteBuffer
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -20,17 +20,21 @@ import java.util.concurrent.atomic.AtomicLong
  * Phone-hosted fan-out. The encoder output is produced once and the same
  * bytes are queued for every connected viewer.
  *
- * Protocol (TCP):
- *   viewer -> "KCAST2 <pin or -> <device name>\n"
- *   server -> "OK <width> <height>\n"  or  "ERR pin|full|closed|denied\n"
- *   then packets: type(1) length(4) ptsUs(8) payload
- *   type 0 = SPS/PPS config, 1 = key frame, 2 = delta frame
+ * Protocol (TCP), version 3:
+ *   viewer -> "KCAST3 <A hex> <device name>\n"
+ *   server -> "SRP <salt hex> <B hex>\n"   (or "ERR closed|full|locked\n")
+ *   viewer -> "M1 <proof hex>\n"
+ *   server -> "M2 <proof hex>\n"           (or "ERR pin\n")
+ *   server -> "OK\n" after the broadcaster approves (or "ERR denied\n")
+ *   then packets: type(1) sealedLength(4) ptsUs(8) sealed(AES-256-GCM)
+ *   types: 0 = SPS/PPS config, 1 = key frame, 2 = delta frame,
+ *          3 = new size (rotation), 9 = first packet: picture size
  */
 class StreamServer(
     private val port: Int,
     width: Int,
     height: Int,
-    private val pin: String?,
+    initialPin: String?,
     private val maxViewers: Int,
     private val requireApproval: Boolean,
     private val onViewersChanged: () -> Unit,
@@ -38,6 +42,16 @@ class StreamServer(
     private val onRequest: (id: Int, name: String, address: String) -> Unit,
     private val onRequestEnd: (id: Int) -> Unit
 ) {
+    private class Credentials(val salt: ByteArray, val verifier: BigInteger)
+
+    @Volatile
+    private var credentials: Credentials = makeCredentials(initialPin)
+
+    private val failures = AtomicInteger(0)
+
+    @Volatile
+    private var lockedUntil = 0L
+
     @Volatile
     private var width: Int = width
 
@@ -74,6 +88,25 @@ class StreamServer(
 
         @Volatile
         var approved = false
+    }
+
+    private fun makeCredentials(pin: String?): Credentials {
+        val salt = Srp.newSalt()
+        return Credentials(salt, Srp.verifier(salt, pin ?: ""))
+    }
+
+    /** Changes the PIN for devices that join from now on. Connected viewers keep watching. */
+    fun setPin(pin: String?) {
+        credentials = makeCredentials(pin)
+        failures.set(0)
+    }
+
+    private fun registerFailure() {
+        if (failures.incrementAndGet() >= 5) {
+            // Too many wrong PINs: stop all joins for five minutes.
+            lockedUntil = System.currentTimeMillis() + 5 * 60 * 1000L
+            failures.set(0)
+        }
     }
 
     fun start() {
@@ -130,22 +163,19 @@ class StreamServer(
         try {
             socket.tcpNoDelay = true
             socket.soTimeout = 5000
-            val line = readLine(socket.getInputStream())
-            if (!line.startsWith("KCAST2 ")) {
+            val ins = socket.getInputStream()
+            val line = readLine(ins, 1024)
+            if (!line.startsWith("KCAST3 ")) {
                 socket.close()
                 return
             }
-            val rest = line.removePrefix("KCAST2 ")
+            val rest = line.removePrefix("KCAST3 ")
             val space = rest.indexOf(' ')
-            val givenPin = if (space < 0) rest else rest.substring(0, space)
+            val aHex = if (space < 0) rest else rest.substring(0, space)
             val name = cleanName(if (space < 0) "" else rest.substring(space + 1))
 
-            val expected = pin
-            if (expected != null &&
-                !MessageDigest.isEqual(expected.toByteArray(), givenPin.toByteArray())
-            ) {
-                Thread.sleep(1000) // Slows down PIN guessing.
-                refuse(socket, "pin")
+            if (System.currentTimeMillis() < lockedUntil) {
+                refuse(socket, "locked")
                 return
             }
             if (!admissionOpen) {
@@ -154,6 +184,48 @@ class StreamServer(
             }
             if (clients.size >= maxViewers) {
                 refuse(socket, "full")
+                return
+            }
+
+            // Prove both sides know the PIN without sending it, and agree on a key.
+            val creds = credentials
+            val srp = Srp.Server(creds.salt, creds.verifier)
+            val viewerA = try {
+                BigInteger(1, Srp.unhex(aHex))
+            } catch (e: IllegalArgumentException) {
+                socket.close()
+                return
+            }
+            if (!srp.setA(viewerA)) {
+                socket.close()
+                return
+            }
+            val rawOut = socket.getOutputStream()
+            rawOut.write(
+                "SRP ${Srp.hex(creds.salt)} ${Srp.hex(Srp.pad(srp.publicB()))}\n".toByteArray()
+            )
+            rawOut.flush()
+            val proofLine = readLine(ins, 256)
+            if (!proofLine.startsWith("M1 ")) {
+                socket.close()
+                return
+            }
+            val serverProof = try {
+                srp.verify(Srp.unhex(proofLine.substring(3)))
+            } catch (e: IllegalArgumentException) {
+                null
+            }
+            if (serverProof == null) {
+                registerFailure()
+                Thread.sleep(1000) // Slows down PIN guessing.
+                refuse(socket, "pin")
+                return
+            }
+            failures.set(0)
+            rawOut.write("M2 ${Srp.hex(serverProof)}\n".toByteArray())
+            rawOut.flush()
+            val sessionKey = srp.key() ?: run {
+                socket.close()
                 return
             }
 
@@ -175,7 +247,7 @@ class StreamServer(
                 }
             }
 
-            val client = Client(id, name, address, socket)
+            val client = Client(id, name, address, socket, SessionCipher(sessionKey, "kcast s2c v1"))
             var accepted = false
             synchronized(admitLock) {
                 if (clients.size < maxViewers && admissionOpen && !closed) {
@@ -188,7 +260,7 @@ class StreamServer(
                 return
             }
             val out = socket.getOutputStream()
-            out.write("OK $width $height\n".toByteArray())
+            out.write("OK\n".toByteArray())
             out.flush()
             socket.soTimeout = 0
             onViewersChanged()
@@ -272,7 +344,8 @@ class StreamServer(
         val id: Int,
         val name: String,
         val address: String,
-        private val socket: Socket
+        private val socket: Socket,
+        private val cipher: SessionCipher
     ) {
         private val queue = LinkedBlockingQueue<Packet>(90)
 
@@ -317,22 +390,30 @@ class StreamServer(
 
         private fun writeLoop() {
             try {
+                // The first encrypted packet tells the viewer the picture size.
+                send(Packet(9, 0L, "$width $height".toByteArray()))
                 while (!dead) {
                     val p = queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
-                    val header = ByteBuffer.allocate(13)
-                    header.put(p.type.toByte())
-                    header.putInt(p.data.size)
-                    header.putLong(p.pts)
-                    out.write(header.array())
-                    out.write(p.data)
-                    out.flush()
-                    sentBytes.addAndGet((13 + p.data.size).toLong())
+                    send(p)
                 }
             } catch (e: Exception) {
                 // Viewer disconnected.
             }
             close()
             removeClient(this)
+        }
+
+        /** Encrypts and writes one packet. Runs only on this client's writer thread. */
+        private fun send(p: Packet) {
+            val sealed = cipher.seal(p.type, p.pts, p.data)
+            val header = ByteBuffer.allocate(13)
+            header.put(p.type.toByte())
+            header.putInt(sealed.size)
+            header.putLong(p.pts)
+            out.write(header.array())
+            out.write(sealed)
+            out.flush()
+            sentBytes.addAndGet((13 + sealed.size).toLong())
         }
 
         fun close() {

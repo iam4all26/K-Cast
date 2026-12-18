@@ -6,7 +6,7 @@ class BroadcastConfig {
     required this.quality,
     required this.fps,
     required this.maxViewers,
-    this.pin,
+    this.usePin = true,
     this.requireApproval = true,
   });
 
@@ -14,6 +14,7 @@ class BroadcastConfig {
   final String quality;
   final int fps;
   final int maxViewers;
-  final String? pin;
+  /// The broadcast creates a fresh 6-digit PIN itself and renews it every 10 minutes.
+  final bool usePin;
   final bool requireApproval;
 }
