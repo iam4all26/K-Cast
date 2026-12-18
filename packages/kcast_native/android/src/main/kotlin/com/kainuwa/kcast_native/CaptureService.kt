@@ -13,6 +13,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -98,6 +99,11 @@ class CaptureService : Service() {
     private var statsRunnable: Runnable? = null
     private val frames = AtomicInteger(0)
     private var curBitrate = 0
+
+    /** Bitrate actually in use: goes down when the Wi-Fi link is weak, back up when it recovers. */
+    private var adaptiveBitrate = 0
+    private var cleanTicks = 0
+    private var wifiLock: WifiManager.WifiLock? = null
     private var curFps = 30
     private var curLongSide = 1280
     private var rotationRunnable: Runnable? = null
@@ -209,6 +215,8 @@ class CaptureService : Service() {
         }
 
         curBitrate = bitrate
+        adaptiveBitrate = bitrate
+        cleanTicks = 0
         curFps = fps
         curLongSide = longSide
         qualityName = quality
@@ -276,6 +284,8 @@ class CaptureService : Service() {
             ann.register("K-Cast ${Build.MODEL}", port, usePin)
             announcer = ann
 
+            acquireWifiLock()
+
             val enc = buildEncoder(width, height)
             encoder = enc
             val surface = enc.start()
@@ -322,6 +332,7 @@ class CaptureService : Service() {
                             "viewers" to viewers
                         )
                     )
+                    adaptBitrate()
                     mainHandler.postDelayed(this, 1000)
                 }
             }
@@ -364,7 +375,7 @@ class CaptureService : Service() {
      */
     private fun buildEncoder(w: Int, h: Int): VideoEncoder {
         val holder = arrayOfNulls<VideoEncoder>(1)
-        val enc = VideoEncoder(w, h, curBitrate, curFps, object : VideoEncoder.Listener {
+        val enc = VideoEncoder(w, h, adaptiveBitrate, curFps, object : VideoEncoder.Listener {
             override fun onConfig(data: ByteArray) {
                 if (encoder === holder[0]) server?.onConfig(data)
             }
@@ -381,6 +392,64 @@ class CaptureService : Service() {
         })
         holder[0] = enc
         return enc
+    }
+
+    /**
+     * Runs once a second. If viewers fall behind (frames dropped or a growing queue)
+     * the bitrate goes down quickly; when the link is clean again it climbs back slowly.
+     */
+    private fun adaptBitrate() {
+        val srv = server ?: return
+        val drops = srv.takeDrops()
+        val depth = srv.maxQueueDepth()
+        val floor = maxOf(250_000, curBitrate / 8)
+        var next = adaptiveBitrate
+        if (drops > 0) {
+            next = (adaptiveBitrate * 0.6).toInt()
+            cleanTicks = 0
+        } else if (depth >= 10) {
+            next = (adaptiveBitrate * 0.85).toInt()
+            cleanTicks = 0
+        } else {
+            cleanTicks++
+            if (cleanTicks >= 6 && adaptiveBitrate < curBitrate) {
+                next = (adaptiveBitrate * 1.1).toInt()
+                cleanTicks = 3
+            }
+        }
+        next = next.coerceIn(floor, curBitrate)
+        if (next != adaptiveBitrate) {
+            adaptiveBitrate = next
+            encoder?.setBitrate(next)
+        }
+    }
+
+    /** Keeps the Wi-Fi radio awake and in low-latency mode while broadcasting. */
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= 29) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            val lock = wm.createWifiLock(mode, "kcast:broadcast")
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            wifiLock = lock
+        } catch (e: Exception) {
+            wifiLock = null
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (e: Exception) {
+            // Ignore.
+        }
+        wifiLock = null
     }
 
     /** When the broadcaster rotates the phone, resize the capture and tell every viewer. */
@@ -402,6 +471,8 @@ class CaptureService : Service() {
         val p = qualityParams(q)
         curLongSide = p.first
         curBitrate = p.second
+        adaptiveBitrate = p.second
+        cleanTicks = 0
         curFps = newFps.coerceIn(5, 60)
         qualityName = q
         fpsValue = curFps
@@ -507,6 +578,7 @@ class CaptureService : Service() {
             // Ignore.
         }
         announcer = null
+        releaseWifiLock()
 
         try {
             virtualDisplay?.release()

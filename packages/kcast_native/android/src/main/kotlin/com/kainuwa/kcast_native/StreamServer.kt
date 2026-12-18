@@ -30,6 +30,11 @@ import java.util.concurrent.atomic.AtomicLong
  *   types: 0 = SPS/PPS config, 1 = key frame, 2 = delta frame,
  *          3 = new size (rotation), 9 = first packet: picture size
  */
+private const val MAX_QUEUE_PACKETS = 30
+private const val MAX_FRAME_AGE_MS = 600L
+private const val STUCK_WRITE_MS = 10_000L
+private const val SEND_BUFFER_BYTES = 64 * 1024
+
 class StreamServer(
     private val port: Int,
     width: Int,
@@ -85,7 +90,18 @@ class StreamServer(
     private var closed = false
     private val sentBytes = AtomicLong(0)
 
-    private class Packet(val type: Int, val pts: Long, val data: ByteArray)
+    private class Packet(val type: Int, val pts: Long, val data: ByteArray) {
+        val bornMs: Long = System.currentTimeMillis()
+    }
+
+    /** Frames dropped because a viewer could not keep up (read by the bitrate controller). */
+    private val drops = AtomicInteger(0)
+
+    /** Number of congestion drops since the last call. */
+    fun takeDrops(): Int = drops.getAndSet(0)
+
+    /** Largest number of frames waiting for one viewer right now. */
+    fun maxQueueDepth(): Int = clients.maxOfOrNull { it.depth() } ?: 0
 
     private class Pending {
         val latch = CountDownLatch(1)
@@ -130,6 +146,23 @@ class StreamServer(
         boundPort = ss.localPort
         val listening = ss
         Thread({ acceptLoop(listening) }, "kcast-accept").start()
+        Thread({ watchdogLoop() }, "kcast-watchdog").start()
+    }
+
+    /** Disconnects a viewer whose socket has been stuck writing for too long (dead Wi-Fi link). */
+    private fun watchdogLoop() {
+        while (!closed) {
+            try {
+                Thread.sleep(2000)
+            } catch (e: InterruptedException) {
+                return
+            }
+            val now = System.currentTimeMillis()
+            for (c in clients) {
+                val started = c.writeStartedMs
+                if (started != 0L && now - started > STUCK_WRITE_MS) c.close()
+            }
+        }
     }
 
     private fun acceptLoop(ss: ServerSocket) {
@@ -166,6 +199,13 @@ class StreamServer(
         var requestId = -1
         try {
             socket.tcpNoDelay = true
+            // A small send buffer makes a slow link show up here (where old frames
+            // can be dropped) instead of hiding seconds of stale video in the kernel.
+            try {
+                socket.sendBufferSize = SEND_BUFFER_BYTES
+            } catch (e: Exception) {
+                // Keep the default.
+            }
             socket.soTimeout = 5000
             val ins = socket.getInputStream()
             val line = readLine(ins, 1024)
@@ -351,7 +391,12 @@ class StreamServer(
         private val socket: Socket,
         private val cipher: SessionCipher
     ) {
-        private val queue = LinkedBlockingQueue<Packet>(90)
+        private val queue = LinkedBlockingQueue<Packet>(MAX_QUEUE_PACKETS)
+
+        @Volatile
+        var writeStartedMs = 0L
+
+        fun depth(): Int = queue.size
 
         @Volatile
         private var needsKey = true
@@ -382,6 +427,8 @@ class StreamServer(
             if (needsKey && p.type != 1) return
             if (queue.remainingCapacity() == 0) {
                 // Viewer is too slow: drop everything and resume at the next key frame.
+                drops.incrementAndGet()
+                needsKey = true
                 queue.clear()
                 config?.let { queue.offer(Packet(0, 0L, it)) }
                 needsKey = true
@@ -398,6 +445,18 @@ class StreamServer(
                 send(Packet(9, 0L, "$width $height".toByteArray()))
                 while (!dead) {
                     val p = queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                    if ((p.type == 1 || p.type == 2) &&
+                        System.currentTimeMillis() - p.bornMs > MAX_FRAME_AGE_MS
+                    ) {
+                        // Too old to be worth showing: skip ahead to a fresh key frame
+                        // instead of letting the delay grow.
+                        drops.incrementAndGet()
+                        needsKey = true
+                        queue.clear()
+                        config?.let { queue.offer(Packet(0, 0L, it)) }
+                        onNeedKeyFrame()
+                        continue
+                    }
                     send(p)
                 }
             } catch (e: Exception) {
@@ -414,9 +473,11 @@ class StreamServer(
             header.put(p.type.toByte())
             header.putInt(sealed.size)
             header.putLong(p.pts)
+            writeStartedMs = System.currentTimeMillis()
             out.write(header.array())
             out.write(sealed)
             out.flush()
+            writeStartedMs = 0L
             sentBytes.addAndGet((13 + sealed.size).toLong())
         }
 

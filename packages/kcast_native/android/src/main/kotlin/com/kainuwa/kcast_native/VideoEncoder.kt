@@ -122,7 +122,7 @@ class VideoEncoder(
         )
         format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
         if (extras) {
             // Repeat the last frame so a still screen keeps producing output.
             format.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 250_000L)
@@ -138,6 +138,17 @@ class VideoEncoder(
             }
         }
         return format
+    }
+
+    /** Changes the target bitrate while encoding (used when the Wi-Fi link gets weak). */
+    fun setBitrate(bitsPerSecond: Int) {
+        try {
+            val params = Bundle()
+            params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitsPerSecond)
+            codec?.setParameters(params)
+        } catch (e: Exception) {
+            // Encoder not running or does not support live changes.
+        }
     }
 
     /** Asks the encoder for a key frame so a new viewer can start decoding. */
