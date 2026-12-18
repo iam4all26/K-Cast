@@ -12,6 +12,9 @@ class CaptureStatus {
     this.port = 0,
     this.admissionOpen = true,
     this.pin = '',
+    this.quality = '720p',
+    this.fps = 30,
+    this.requireApproval = true,
     this.error,
   });
 
@@ -22,6 +25,9 @@ class CaptureStatus {
   final int port;
   final bool admissionOpen;
   final String pin; // empty when no PIN is used
+  final String quality;
+  final int fps;
+  final bool requireApproval;
   final String? error;
 
   factory CaptureStatus.fromMap(Map<dynamic, dynamic> m) {
@@ -33,6 +39,9 @@ class CaptureStatus {
       port: (m['port'] as num?)?.toInt() ?? 0,
       admissionOpen: m['admissionOpen'] != false,
       pin: (m['pin'] as String?) ?? '',
+      quality: (m['quality'] as String?) ?? '720p',
+      fps: (m['fps'] as num?)?.toInt() ?? 30,
+      requireApproval: m['requireApproval'] != false,
       error: m['error'] as String?,
     );
   }
@@ -180,6 +189,21 @@ class KcastNative {
     } on PlatformException {
       return 'Android device';
     }
+  }
+
+  /// Changes quality ('480p', '720p', '1080p') and frame rate while live.
+  static Future<void> setQuality(String quality, int fps) async {
+    await _methods.invokeMethod<bool>('setQuality', {'quality': quality, 'fps': fps});
+  }
+
+  /// Turns "approve each viewer" on or off while live.
+  static Future<void> setRequireApproval(bool value) async {
+    await _methods.invokeMethod<bool>('setRequireApproval', {'value': value});
+  }
+
+  /// Makes a new PIN now. Returns it, or null if this broadcast uses no PIN.
+  static Future<String?> renewPin() async {
+    return _methods.invokeMethod<String>('renewPin');
   }
 
   /// Small saved settings (for example the theme choice). Null if nothing is saved.

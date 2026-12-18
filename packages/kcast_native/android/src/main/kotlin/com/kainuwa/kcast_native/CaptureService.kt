@@ -72,6 +72,15 @@ class CaptureService : Service() {
         var pin: String? = null
 
         @Volatile
+        var qualityName = "720p"
+
+        @Volatile
+        var fpsValue = 30
+
+        @Volatile
+        var approvalRequired = true
+
+        @Volatile
         var lastError: String? = null
 
         @Volatile
@@ -93,6 +102,7 @@ class CaptureService : Service() {
     private var curLongSide = 1280
     private var rotationRunnable: Runnable? = null
     private var pinRunnable: Runnable? = null
+    private var pinEnabled = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -201,6 +211,10 @@ class CaptureService : Service() {
         curBitrate = bitrate
         curFps = fps
         curLongSide = longSide
+        qualityName = quality
+        fpsValue = fps
+        approvalRequired = requireApproval
+        pinEnabled = usePin
 
         try {
             val manager =
@@ -371,9 +385,52 @@ class CaptureService : Service() {
 
     /** When the broadcaster rotates the phone, resize the capture and tell every viewer. */
     private fun checkRotation() {
-        val vd = virtualDisplay ?: return
         val size = captureSize(curLongSide)
         if (size.first == width && size.second == height) return
+        applyEncoder(size)
+    }
+
+    private fun qualityParams(q: String): Pair<Int, Int> = when (q) {
+        "480p" -> Pair(854, 1_500_000)
+        "1080p" -> Pair(1920, 6_000_000)
+        else -> Pair(1280, 3_000_000)
+    }
+
+    /** Changes quality and frame rate while broadcasting. Viewers keep watching. */
+    fun setQuality(q: String, newFps: Int) {
+        if (!running) return
+        val p = qualityParams(q)
+        curLongSide = p.first
+        curBitrate = p.second
+        curFps = newFps.coerceIn(5, 60)
+        qualityName = q
+        fpsValue = curFps
+        applyEncoder(captureSize(curLongSide))
+    }
+
+    /** Switches the join approval on or off for devices that join from now on. */
+    fun setRequireApproval(value: Boolean) {
+        approvalRequired = value
+        server?.requireApproval = value
+    }
+
+    /** Makes a fresh PIN right away. Returns it, or null when no PIN is used. */
+    fun renewPin(): String? {
+        if (!running || !pinEnabled) return null
+        val fresh = newPin()
+        pin = fresh
+        server?.setPin(fresh)
+        CaptureEvents.emit(mapOf("event" to "pin", "pin" to fresh))
+        pinRunnable?.let {
+            mainHandler.removeCallbacks(it)
+            mainHandler.postDelayed(it, PIN_LIFETIME_MS)
+        }
+        return fresh
+    }
+
+    /** Replaces the encoder (new size, quality or frame rate) and tells every viewer. */
+    private fun applyEncoder(size: Pair<Int, Int>) {
+        val vd = virtualDisplay ?: return
         val oldEncoder = encoder
         val oldSurface = inputSurface
         try {
@@ -401,7 +458,7 @@ class CaptureService : Service() {
                 mapOf("event" to "resized", "width" to width, "height" to height)
             )
         } catch (e: Exception) {
-            fail("Could not adjust the broadcast after rotating: ${e.message}")
+            fail("Could not adjust the broadcast: ${e.message}")
         }
     }
 

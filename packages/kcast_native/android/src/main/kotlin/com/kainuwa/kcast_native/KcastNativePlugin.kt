@@ -138,10 +138,24 @@ class KcastNativePlugin :
                     "port" to CaptureService.port,
                     "admissionOpen" to CaptureService.admissionOpen,
                     "pin" to (CaptureService.pin ?: ""),
+                    "quality" to CaptureService.qualityName,
+                    "fps" to CaptureService.fpsValue,
+                    "requireApproval" to CaptureService.approvalRequired,
                     "error" to CaptureService.lastError
                 )
             )
             "localAddresses" -> result.success(localAddresses())
+            "setQuality" -> {
+                val q = call.argument<String>("quality") ?: "720p"
+                val f = call.argument<Int>("fps") ?: 30
+                CaptureService.instance?.setQuality(q, f)
+                result.success(true)
+            }
+            "setRequireApproval" -> {
+                CaptureService.instance?.setRequireApproval(call.argument<Boolean>("value") ?: true)
+                result.success(true)
+            }
+            "renewPin" -> result.success(CaptureService.instance?.renewPin())
             "getPref" -> {
                 val key = call.argument<String>("key")
                 val prefs = appContext?.getSharedPreferences("kcast_prefs", Context.MODE_PRIVATE)

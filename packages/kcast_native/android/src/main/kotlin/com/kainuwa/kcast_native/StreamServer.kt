@@ -36,7 +36,7 @@ class StreamServer(
     height: Int,
     initialPin: String?,
     private val maxViewers: Int,
-    private val requireApproval: Boolean,
+    requireApprovalInitial: Boolean,
     private val onViewersChanged: () -> Unit,
     private val onNeedKeyFrame: () -> Unit,
     private val onRequest: (id: Int, name: String, address: String) -> Unit,
@@ -51,6 +51,10 @@ class StreamServer(
 
     @Volatile
     private var lockedUntil = 0L
+
+    /** Can be switched while broadcasting. */
+    @Volatile
+    var requireApproval: Boolean = requireApprovalInitial
 
     @Volatile
     private var width: Int = width

@@ -7,6 +7,7 @@ import '../models/broadcast_config.dart';
 import '../models/connection_mode.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
+import '../widgets/appearance_sheet.dart';
 import 'qr_pairing_screen.dart';
 import 'viewer_management_screen.dart';
 
@@ -32,6 +33,10 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   int _viewers = 0;
   int _port = 0;
   String _pin = '';
+  late String _quality = widget.config.quality;
+  late int _fps2 = widget.config.fps;
+  late bool _approve = widget.config.requireApproval;
+  bool _awake = true;
   List<String> _addresses = const [];
   final Map<int, BuildContext> _dialogs = <int, BuildContext>{};
 
@@ -41,6 +46,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     _sub = KcastNative.events().listen(_onEvent);
     _loadStatus();
     _loadAddresses();
+    KcastNative.keepScreenOn(true);
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!_paused && mounted) {
         setState(() => _seconds++);
@@ -52,6 +58,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   void dispose() {
     _timer?.cancel();
     _sub?.cancel();
+    KcastNative.keepScreenOn(false);
     KcastNative.stopCapture();
     super.dispose();
   }
@@ -75,6 +82,11 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
       _viewers = s.viewers;
       _port = s.port;
       _pin = s.pin;
+      if (s.capturing) {
+        _quality = s.quality;
+        _fps2 = s.fps;
+        _approve = s.requireApproval;
+      }
     });
   }
 
@@ -171,6 +183,121 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
           pin: _pin,
         ),
       ),
+    );
+  }
+
+  void _openSettings() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (sheetContext, setSheet) {
+            void both(VoidCallback fn) {
+              setState(fn);
+              setSheet(() {});
+            }
+
+            return SafeArea(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      'Live settings',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text('Quality',
+                        style: TextStyle(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 8),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: '480p', label: Text('480p')),
+                        ButtonSegment(value: '720p', label: Text('720p')),
+                        ButtonSegment(value: '1080p', label: Text('1080p')),
+                      ],
+                      selected: {_quality},
+                      onSelectionChanged: (v) {
+                        both(() => _quality = v.first);
+                        KcastNative.setQuality(_quality, _fps2);
+                      },
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Lower quality uses less Wi-Fi and is smoother with many viewers.',
+                      style: TextStyle(color: context.kc.muted, fontSize: 12),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text('Frame rate',
+                        style: TextStyle(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 8),
+                    SegmentedButton<int>(
+                      segments: const [
+                        ButtonSegment(value: 15, label: Text('15')),
+                        ButtonSegment(value: 24, label: Text('24')),
+                        ButtonSegment(value: 30, label: Text('30')),
+                      ],
+                      selected: {_fps2},
+                      onSelectionChanged: (v) {
+                        both(() => _fps2 = v.first);
+                        KcastNative.setQuality(_quality, _fps2);
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Approve each new viewer'),
+                      subtitle: const Text('Applies to devices that join next.'),
+                      value: _approve,
+                      onChanged: (v) {
+                        both(() => _approve = v);
+                        KcastNative.setRequireApproval(v);
+                      },
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Keep my screen awake'),
+                      subtitle:
+                          const Text('A sleeping screen would show black to viewers.'),
+                      value: _awake,
+                      onChanged: (v) {
+                        both(() => _awake = v);
+                        KcastNative.keepScreenOn(v);
+                      },
+                    ),
+                    if (_pin.isNotEmpty)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.refresh,
+                            color: AppColors.purple),
+                        title: const Text('New PIN now'),
+                        subtitle: Text('Current PIN: $_pin. People already watching stay connected.'),
+                        onTap: () async {
+                          final fresh = await KcastNative.renewPin();
+                          if (fresh != null && mounted) {
+                            both(() => _pin = fresh);
+                          }
+                        },
+                      ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.brightness_6_outlined,
+                          color: AppColors.purple),
+                      title: const Text('Appearance'),
+                      subtitle: const Text('System, light or dark'),
+                      onTap: () => showAppearanceSheet(context),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -324,7 +451,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
           ),
           const SizedBox(height: 8),
           Text(
-            '${cfg.mode.label}  •  ${cfg.quality}  •  ${cfg.fps} FPS'
+            '${cfg.mode.label}  •  $_quality  •  $_fps2 FPS'
             '${_pin.isNotEmpty ? '  •  PIN $_pin' : ''}',
             style: TextStyle(color: context.kc.muted, fontSize: 13),
           ),
@@ -420,13 +547,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                 label: 'Settings',
                 background: context.kc.card,
                 iconColor: AppColors.purpleDark,
-                onTap: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Live settings will arrive later.'),
-                    ),
-                  );
-                },
+                onTap: _openSettings,
               ),
             ],
           ),
