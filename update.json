@@ -1,0 +1,8 @@
+{
+  "latest_build": 1,
+  "latest_version": "1.0.0",
+  "min_build": 1,
+  "download_url": "https://github.com/iam4all26/K-Cast/releases/latest",
+  "message": "A new version of K-Cast is ready with improvements.",
+  "force_message": "This version of K-Cast is no longer supported. Please update to continue."
+}
