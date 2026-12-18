@@ -174,6 +174,44 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
     );
   }
 
+  /// Asks before ending the broadcast, so nobody stops it by accident.
+  Future<void> _confirmStop() async {
+    final count = _viewers;
+    final who = count == 0
+        ? 'No one is watching right now.'
+        : count == 1
+            ? '1 person is watching. They will be disconnected immediately.'
+            : '$count people are watching. They will all be disconnected '
+                'immediately.';
+    final stop = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        return AlertDialog(
+          icon: const Icon(Icons.warning_amber_rounded,
+              color: AppColors.red, size: 40),
+          title: const Text('Stop broadcasting?'),
+          content: Text(
+            '$who\n\nYour screen will stop being shared. To share again you '
+            'will need to start a new broadcast.',
+          ),
+          actions: [
+            FilledButton(
+              autofocus: true,
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Keep broadcasting'),
+            ),
+            TextButton(
+              style: TextButton.styleFrom(foregroundColor: AppColors.red),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Stop broadcast'),
+            ),
+          ],
+        );
+      },
+    );
+    if (stop == true) await _stop();
+  }
+
   Future<void> _stop() async {
     await KcastNative.stopCapture();
     if (!mounted) return;
@@ -192,7 +230,13 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
   @override
   Widget build(BuildContext context) {
     final cfg = widget.config;
-    return GradientPage(
+    return PopScope(
+      // Back, the arrow and the Stop button all ask first.
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop) _confirmStop();
+      },
+      child: GradientPage(
       title: 'Live Broadcast',
       actions: [
         IconButton(
@@ -369,7 +413,7 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
                 label: 'Stop',
                 background: AppColors.red,
                 iconColor: Colors.white,
-                onTap: _stop,
+                onTap: _confirmStop,
               ),
               _RoundAction(
                 icon: Icons.settings_outlined,
@@ -389,10 +433,11 @@ class _LiveBroadcastScreenState extends State<LiveBroadcastScreen> {
           const SizedBox(height: 18),
           const PreviewNote(
             'Viewers can scan the QR code, find you under Nearby, or type the '
-            'address above. The link is not encrypted yet: use it only on '
-            'networks you trust.',
+            'address above. The stream is encrypted. Share the PIN only with '
+            'people you want to watch.',
           ),
         ],
+      ),
       ),
     );
   }
